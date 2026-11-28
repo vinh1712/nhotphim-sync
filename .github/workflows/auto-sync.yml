@@ -3,12 +3,15 @@ name: Auto sync nhẹ (3 nguồn)
 # Chạy ngầm, không cần mở trang admin. Mỗi lượt đọc 3 trang đầu "phim mới cập
 # nhật" của 3 nguồn, sync phim có mốc modified đổi (có quét lại định kỳ) và tối
 # đa 1 phim Trung Quốc mới từ KKPhim/VodPhim.
-# GitHub `schedule` có thể chạy trễ/không đều nên lịch 30 phút chính do
-# scripts/trigger-dispatch.ps1 + Task Scheduler bắn workflow_dispatch ở khung
-# :00/:30. Cron ở dưới là dự phòng.
+# Cron schedule chạy trên HẠ TẦNG GITHUB nên vẫn chạy khi máy nhà tắt (đây là
+# lịch dự phòng). GitHub hay dồn/trễ cron nên Task Scheduler + trigger-dispatch
+# vẫn là lịch chính ở khung :00/:30 khi máy bật.
+# Cron tính theo UTC, máy mình UTC+7 nên "0 15 * * *" = 22:00 giờ máy (khôi phục
+# đúng lịch 22h ngày xưa). Dùng phút lệch giờ cho lượt 15 phút để tránh kẹt :00.
 on:
   schedule:
-    - cron: "0,30 * * * *"
+    - cron: "7,22,37,52 * * * *"
+    - cron: "0 15 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
