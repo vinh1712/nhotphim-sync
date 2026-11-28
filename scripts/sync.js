@@ -308,19 +308,35 @@ async function fetchNcJson(url, referer = "") {
   }
 }
 
-function pickVietsubServerData(eps) {
+function deaccent(s) {
+  return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+// Giống app.js:_serverKind — dub CHỈ lấy server ghi rõ thuyết minh/lồng tiếng,
+// không trộn server Vietsub vào ô dub của admin.
+function serverKind(name) {
+  const n = deaccent(name);
+  if (/thuyet minh|long tieng|\bdub\b|voice over/.test(n)) return "dub";
+  if (/vietsub|phu de|\bsub\b/.test(n)) return "vs";
+  return "";
+}
+function pickServerDataByKind(eps, kind, wantCount) {
   if (!Array.isArray(eps) || !eps.length) return [];
-  const isVietsub = (name) => {
-    const n = (name || "").toLowerCase();
-    if (n.includes("lồng tiếng") || n.includes("long tieng") || n.includes("thuyết minh") || n.includes("thuyet minh")) return false;
-    return n.includes("vietsub") || n.includes("phụ đề") || n.includes("phu de") || n.includes("sub");
-  };
-  const vs = eps.filter((sv) => isVietsub(sv.server_name));
-  const pool = vs.length ? vs : eps;
+  let pool = eps.filter((sv) => serverKind(sv.server_name) === kind);
+  if (!pool.length && kind === "vs") pool = eps.filter((sv) => serverKind(sv.server_name) !== "dub");
+  if (!pool.length && kind === "vs") pool = eps;
+  if (!pool.length) return [];
   let best = pool[0];
   for (const sv of pool) if ((sv.server_data || []).length > (best.server_data || []).length) best = sv;
-  return best?.server_data || [];
+  let bestData = best?.server_data || [];
+  if (wantCount && bestData.length < wantCount) {
+    const others = eps.filter((sv) => pool.indexOf(sv) < 0 && serverKind(sv.server_name) !== (kind === "vs" ? "dub" : "vs"));
+    const cand = pool.concat(others).find((sv) => (sv.server_data || []).length >= wantCount);
+    if (cand) bestData = cand.server_data || [];
+  }
+  return bestData;
 }
+function pickVietsubServerData(eps, wantCount) { return pickServerDataByKind(eps, "vs", wantCount); }
+function pickDubServerData(eps, wantCount) { return pickServerDataByKind(eps, "dub", wantCount); }
 // ---------- NguonC ----------
 async function nguoncSearch(keyword, limit = 10) {
   try {
@@ -497,7 +513,11 @@ async function getKKFullData(m) {
     console.warn(`  KKPhim: tên khớp nhưng QUỐC GIA không khớp (phim "${detail.movie.name}") → bỏ qua, tránh nhầm phim remake`);
     return { movie: null, serverData: [] };
   }
-  return { movie: detail.movie, serverData: pickVietsubServerData(detail.episodes) };
+  return {
+    movie: detail.movie,
+    serverData: pickVietsubServerData(detail.episodes),
+    dubServerData: pickDubServerData(detail.episodes),
+  };
 }
 
 // ---------- VodPhim (api.xink.pro) — nguồn cho Server 3 (SV3) ----------
@@ -595,7 +615,11 @@ async function getVPFullData(m) {
     console.warn(`  VodPhim: tên khớp nhưng QUỐC GIA không khớp (phim "${detail.movie.name}") → bỏ qua, tránh nhầm phim remake`);
     return { movie: null, serverData: [] };
   }
-  return { movie: detail.movie, serverData: pickVietsubServerData(detail.episodes) };
+  return {
+    movie: detail.movie,
+    serverData: pickVietsubServerData(detail.episodes),
+    dubServerData: pickDubServerData(detail.episodes),
+  };
 }
 
 // Tìm slug NguonC theo tên (chỉ nhận khớp tên CHÍNH XÁC, giống bản trên web)
@@ -629,7 +653,12 @@ async function getNCFullData(m) {
     console.warn(`  NguonC: tên khớp nhưng QUỐC GIA không khớp (phim "${detail.movie.name}") → bỏ qua`);
     return { movie: null, serverData: [], slug };
   }
-  return { movie: detail.movie, serverData: pickVietsubServerData(detail.episodes), slug };
+  return {
+    movie: detail.movie,
+    serverData: pickVietsubServerData(detail.episodes),
+    dubServerData: pickDubServerData(detail.episodes),
+    slug,
+  };
 }
 
 // ---------- Supabase ----------
@@ -674,7 +703,8 @@ async function loadMissingSVTargets() {
   return out.filter((m) => {
     if (m.type === "movie" || m.epstatus !== "Hoàn thành") return false;
     const eps = parseEpisodes(m.episodes);
-    return eps.length > 0 && eps.some((e) => !e.link || !e.link2 || !e.link3);
+    return eps.length > 0 && eps.some((e) =>
+      !e.link || !e.link2 || !e.link3 || !e.linkDub || !e.link2Dub || !e.link3Dub);
   });
 }
 
@@ -717,6 +747,10 @@ function mergeAllSourceEpisodes(oldEps, sources) {
         link: (base && base.link) || "",
         link2: (base && base.link2) || "",
         link3: (base && base.link3) || "",
+        // Server "Thuyết minh" của web đọc các field này — admin cũng lưu riêng.
+        linkDub: (base && base.linkDub) || "",
+        link2Dub: (base && base.link2Dub) || "",
+        link3Dub: (base && base.link3Dub) || "",
       });
     }
     return byNum.get(num);
@@ -732,13 +766,20 @@ function mergeAllSourceEpisodes(oldEps, sources) {
     (serverData || []).forEach((ep, i) => {
       const num = extractEpNum(ep.name) || i + 1;
       const target = ensure(num, ep.name);
-      const link = slot === "link" ? (ep.link || ep.link_embed || "") : (ep.link_embed || "");
+      let link;
+      if (slot === "link") link = ep.link || ep.link_embed || "";
+      // KKPhim lưu M3U8 thẳng vào link2/link2Dub (web chỉ đọc .m3u8 ở đây).
+      else if (slot === "link2" || slot === "link2Dub") link = ep.link_m3u8 || ep.link_embed || "";
+      else link = ep.link_embed || ep.link || "";
       if (link && !target[slot]) target[slot] = link;
     });
   };
   fill(sources.nc && sources.nc.serverData, "link");
   fill(sources.kk && sources.kk.serverData, "link2");
   fill(sources.vp && sources.vp.serverData, "link3");
+  fill(sources.nc && sources.nc.dubServerData, "linkDub");
+  fill(sources.kk && sources.kk.dubServerData, "link2Dub");
+  fill(sources.vp && sources.vp.dubServerData, "link3Dub");
 
   const episodes = [...byNum.values()];
   if (episodes.length && episodes.every((x) => extractEpNum(x.name) > 0)) {
@@ -800,6 +841,7 @@ function buildAllSourcesUpdate(m, sources) {
       link: episodes.filter((e) => e.link).length,
       link2: episodes.filter((e) => e.link2).length,
       link3: episodes.filter((e) => e.link3).length,
+      dub: episodes.filter((e) => e.linkDub || e.link2Dub || e.link3Dub).length,
     },
     total: episodes.length,
   };
@@ -819,7 +861,7 @@ async function syncFromAllSources(m) {
 
   const result = buildAllSourcesUpdate(m, { nc, kk, vp });
   console.log(
-    `  → Gộp ${result.total} tập | điền link: ${result.filled.link}, link2: ${result.filled.link2}, link3: ${result.filled.link3} | metadata: ${result.metaFrom || "DB"}`
+    `  → Gộp ${result.total} tập | điền link: ${result.filled.link}, link2: ${result.filled.link2}, link3: ${result.filled.link3}, dub: ${result.filled.dub} | metadata: ${result.metaFrom || "DB"}`
   );
   return result;
 }
@@ -956,12 +998,12 @@ async function fixBrokenPosters() {
 async function backfillAllServers(m) {
   const oldEpisodes = parseEpisodes(m.episodes);
   if (!oldEpisodes.length) return null;
-  const needLink = oldEpisodes.some((e) => !e.link);
-  const needLink2 = oldEpisodes.some((e) => !e.link2);
-  const needLink3 = oldEpisodes.some((e) => !e.link3);
+  const needLink = oldEpisodes.some((e) => !e.link || !e.linkDub);
+  const needLink2 = oldEpisodes.some((e) => !e.link2 || !e.link2Dub);
+  const needLink3 = oldEpisodes.some((e) => !e.link3 || !e.link3Dub);
   if (!needLink && !needLink2 && !needLink3) return null;
 
-  const empty = { movie: null, serverData: [], slug: "" };
+  const empty = { movie: null, serverData: [], dubServerData: [], slug: "" };
   const nc = needLink ? await getNCFullData(m) : empty;
   const kk = needLink2 ? await getKKFullData(m) : empty;
   const vp = needLink3 ? await getVPFullData(m) : empty;
@@ -974,7 +1016,7 @@ async function backfillAllServers(m) {
   const changed = episodes.some((e, i) => {
     const num = extractEpNum(e.name);
     const old = (num && oldEpisodes.find((x) => extractEpNum(x.name) === num)) || oldEpisodes[i] || {};
-    return ["link", "link2", "link3"].some((k) => (old[k] || "") !== (e[k] || ""));
+    return ["link", "link2", "link3", "linkDub", "link2Dub", "link3Dub"].some((k) => (old[k] || "") !== (e[k] || ""));
   });
   if (!changed) return null;
   return { fields: { episodes: JSON.stringify(episodes) } };
@@ -1102,6 +1144,8 @@ function buildNewMovieFromVP(movie, groupInfo) {
     part_number: groupInfo ? groupInfo.partNumber : null,
   };
 
+  const dubData = pickDubServerData(movie._episodes);
+  const dubByNum = new Map(dubData.map((ep, i) => [extractEpNum(ep.name) || i + 1, ep]));
   if (isSingle) {
     const sd = pickVietsubServerData(movie._episodes)[0];
     payload.embedurl = null;
@@ -1112,12 +1156,24 @@ function buildNewMovieFromVP(movie, groupInfo) {
     payload.totalep = null;
     payload.currentep = null;
     payload.epstatus = null;
+    const dub = dubData[0];
+    if (dub) {
+      payload.extra = {
+        dubEmbeds: { nc: "", kk: "", vp: dub.link_embed || "" },
+        m3u8Dub: ["", "", ""],
+      };
+    }
   } else {
     const serverData = pickVietsubServerData(movie._episodes);
-    const eps = serverData.map((ep, i) => ({
-      name: ep.name || "Tập " + (i + 1),
-      link: "", link2: "", link3: ep.link_embed || "",
-    }));
+    const eps = serverData.map((ep, i) => {
+      const num = extractEpNum(ep.name) || i + 1;
+      const dub = dubByNum.get(num) || {};
+      return {
+        name: ep.name || "Tập " + (i + 1),
+        link: "", link2: "", link3: ep.link_embed || "",
+        link3Dub: dub.link_embed || "",
+      };
+    });
     const curNum = extractEpNum(movie.episode_current) || eps.length;
     const totalEp = parseInt(movie.episode_total) || eps.length;
     const low = (movie.episode_current || "").toLowerCase();
@@ -1309,9 +1365,9 @@ module.exports = {
   NGUONC_BASE, KKPHIM_BASE, VODPHIM_BASE,
   fetchJson, fetchNcJson, resetNcDirectBlock, isNcDirectBlocked,
   normalizeStr, dedupKey, keysMatch, isDuplicateMovie, extractEpNum,
-  pickVietsubServerData, patchMovie, pushNotifs,
+  pickVietsubServerData, pickDubServerData, patchMovie, pushNotifs,
   setNcDetailCache, getNcDetail, getNcCacheAgeMs, findNcSlugFromCache, normalizeNcDetail,
   flattenNguonCCategory, normEpisodesNC, parseExtra,
   syncFromAllSources, buildAllSourcesUpdate, mergeAllSourceEpisodes,
-  insertMovie, GENRE_IMPORT_MAP, COUNTRY_IMPORT_MAP, sleep,
+  detectSeasonMarker, insertMovie, GENRE_IMPORT_MAP, COUNTRY_IMPORT_MAP, sleep,
 };

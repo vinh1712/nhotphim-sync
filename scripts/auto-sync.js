@@ -4,12 +4,14 @@
 //   1. Đọc NHIỀU TRANG (mặc định 3) danh sách "phim mới cập nhật" của 3 nguồn.
 //   2. So mốc modified.time với mốc đã lưu ở bảng public.auto_sync_state.
 //   3. Phim đã có trong DB -> sync 3 server RIÊNG BIỆT bằng helper của sync.js
-//      (NguonC -> link, KKPhim -> link2, VodPhim -> link3; không thay thế chéo).
+//      (NguonC -> link, KKPhim -> link2, VodPhim -> link3; không thay thế chéo)
+//      + server Thuyết minh riêng (linkDub/link2Dub/link3Dub).
 //   4. Phim chưa có -> thêm tối đa 1 phim Trung Quốc (năm >= 2026) mỗi lượt,
 //      CHỈ lấy từ KKPhim/VodPhim (NguonC bị Cloudflare chặn trên runner).
 //   5. Tự điền TMDB/IMDb (extra.tmdbId/tmdbScore/imdbId/imdbScore), Chất lượng
-//      (movies.quality = 4K/HD), duration/director/trailer, sub chuẩn admin và
-//      mốc episodesRevision khi sửa tập — GIỐNG nút/trình soạn trong trang quản lý.
+//      (movies.quality = 4K/HD), duration/director/trailer, sub chuẩn admin,
+//      series_group/part_number và mốc episodesRevision khi sửa tập — GIỐNG
+//      nút/trình soạn trong trang quản lý. Chỉ lấp field trống, không đè admin.
 //
 // Lần chạy đầu CHỈ ghi mốc (baseline), không import hàng loạt.
 // Lịch thực tế: 30 phút/lượt (khung :00/:30) do máy nhà dispatch.
@@ -34,6 +36,7 @@ const {
   SB_URL, SB_HEADERS, DRY_RUN,
   fetchJson, fetchNcJson, resetNcDirectBlock, isNcDirectBlocked, getNcCacheAgeMs,
   dedupKey, keysMatch, isDuplicateMovie, extractEpNum, pickVietsubServerData,
+  pickDubServerData, detectSeasonMarker,
   patchMovie, pushNotifs, syncFromAllSources, insertMovie,
   setNcDetailCache, getNcDetail, normalizeNcDetail, parseExtra,
   GENRE_IMPORT_MAP, COUNTRY_IMPORT_MAP, sleep,
@@ -337,7 +340,10 @@ async function detailVP(slug) {
       raw: m, // VodPhim là nguồn duy nhất có bản 4K thật
       episodes: (d.episodes || []).map((sv) => ({
         server_name: sv.server_name || "VodPhim Server",
-        server_data: (sv.server_data || []).map((ep) => ({ name: ep.name || "", link_embed: ep.link_embed || "", link_m3u8: ep.link_m3u8 || "" })),
+        server_data: (sv.server_data || []).map((ep) => ({
+          // VodPhim để tên tập ở filename — copy như sync.js/admin, không thì tên tập trống.
+          name: ep.filename || ep.name || "", link_embed: ep.link_embed || "", link_m3u8: ep.link_m3u8 || "",
+        })),
       })),
     };
   } catch (e) { console.warn(`  VP detail lỗi (${slug}): ${e.message}`); return { movie: null, episodes: [] }; }
@@ -567,6 +573,18 @@ function metaPatchForMovie(m, sources, syncResult) {
     const t = scalar(raw.trailer_url || raw.trailer);
     if (t) next.trailer = t;
   }
+  // Phim lẻ: web đọc server Thuyết minh từ extra.dubEmbeds/m3u8Dub. Chỉ lấp khi
+  // admin chưa tự chọn — không đè lựa chọn có sẵn.
+  if (!next.dubEmbeds) {
+    for (const [s, slot] of [["vp", "vp"], ["kk", "kk"], ["nc", "nc"]]) {
+      const dub = (sources && sources[s] && sources[s].dubServerData || [])[0];
+      const url = dub && (dub.link_embed || dub.link_m3u8);
+      if (!url) continue;
+      next.dubEmbeds = { nc: "", kk: "", vp: "", [slot]: dub.link_embed || "" };
+      if (slot === "kk" && dub.link_m3u8) next.m3u8Dub = ["", dub.link_m3u8, ""];
+      break;
+    }
+  }
   // Admin ghi mốc này mỗi lần Lưu để web reload danh sách tập. auto-sync cũng
   // phải ghi khi sửa link/số tập, nếu không thẻ vẫn hiện số tập cũ dù DB đổi.
   if (syncResult && (syncResult.linksChanged || syncResult.hasNewEp)) {
@@ -588,6 +606,17 @@ function metaPatchForMovie(m, sources, syncResult) {
 function buildNewPayload(movie, episodes, src, slug, meta) {
   const isSingle = movie.type === "single";
   const serverData = pickVietsubServerData(episodes);
+  // Admin lưu server Thuyết minh riêng — chỉ lấy server ghi rõ dub, không chèn link Vietsub.
+  const dubData = pickDubServerData(episodes);
+  const dubByNum = new Map(dubData.map((ep, i) => [extractEpNum(ep.name) || i + 1, ep]));
+  const dubFirst = dubData[0] || {};
+  const dubExtra = dubFirst.link_embed || dubFirst.link_m3u8 ? {
+    dubEmbeds: { nc: "", kk: "", vp: "", [src]: dubFirst.link_embed || "" },
+    m3u8Dub: ["", "", ""],
+    ...(src === "kk" && dubFirst.link_m3u8 ? { m3u8Dub: ["", dubFirst.link_m3u8, ""] } : {}),
+  } : {};
+  // Nhận diện "[Mùa 2]"/"Phần 2" y hệt luồng import của admin.
+  const season = detectSeasonMarker(movie.origin_name || "") || detectSeasonMarker(movie.name || "");
   const genres = (movie.category || []).map((g) => GENRE_IMPORT_MAP[String((g && g.name) || "").toLowerCase()]).filter(Boolean).join(",");
   const countryName = String((movie.country && movie.country[0] && movie.country[0].name) || "").toLowerCase();
   const countrySlug = String((movie.country && movie.country[0] && movie.country[0].slug) || "").toLowerCase();
@@ -607,13 +636,15 @@ function buildNewPayload(movie, episodes, src, slug, meta) {
     embedurl2: src === "kk" ? (first.link_embed || null) : null,
     embedurl3: src === "vp" ? (first.link_embed || null) : null,
     ophim_slug: src === "nc" ? slug : null,
-    series_group: null, part_number: null,
+    series_group: season ? season.baseTitle : null,
+    part_number: season ? season.partNum : null,
     // Giữ slug từng nguồn để các lần sync tập sau không phải search lại.
-    // 4 field ratings + formats đi cùng giống như bấm Lưu trong trang quản lý.
+    // 4 field ratings + formats + dub đi cùng giống như bấm Lưu trong trang quản lý.
     extra: {
       sourceSlug: { [src]: slug },
       ...((meta && meta.extra) || {}),
       ...(meta && meta.quality ? { formats: [meta.quality] } : {}),
+      ...dubExtra,
     },
   };
 
@@ -621,9 +652,17 @@ function buildNewPayload(movie, episodes, src, slug, meta) {
     payload.ep = "Full"; payload.episodes = null;
     payload.totalep = null; payload.currentep = null; payload.epstatus = null;
   } else {
-    const eps = serverData.map((ep, i) => ({
-      name: ep.name || `Tập ${i + 1}`, link: "", link2: "", link3: "", [slot]: ep.link_embed || "",
-    }));
+    const eps = serverData.map((ep, i) => {
+      const num = extractEpNum(ep.name) || i + 1;
+      const dub = dubByNum.get(num) || {};
+      return {
+        name: ep.name || `Tập ${i + 1}`, link: "", link2: "", link3: "", [slot]: ep.link_embed || "",
+        // Đúng slot của từng nguồn: NC->linkDub, KK->link2Dub (m3u8), VP->link3Dub.
+        ...(src === "nc" && dub.link_embed ? { linkDub: dub.link_embed } : {}),
+        ...(src === "kk" && (dub.link_m3u8 || dub.link_embed) ? { link2Dub: dub.link_m3u8 || dub.link_embed } : {}),
+        ...(src === "vp" && dub.link_embed ? { link3Dub: dub.link_embed } : {}),
+      };
+    });
     const cur = extractEpNum(movie.episode_current) || eps.length;
     const total = parseInt(movie.episode_total) || eps.length;
     const done = /hoàn|full/i.test(movie.episode_current || "");
