@@ -84,13 +84,22 @@ try {
     Write-Log ("WARN không lấy được slug từ DB: {0}" -f $_.Exception.Message)
   }
 
+  # Tiết kiệm băng thông: mỗi lượt CHỈ fetch lại detail của các phim vừa đổi mốc
+  # (30 item đầu danh sách). Toàn bộ slug trong DB chỉ quét lại 4 tiếng/lần —
+  # đủ để SV1 không bị thiếu link, mà không tải lại ~274 detail mỗi 30 phút
+  # (đây là nguyên nhân tốn hàng chục GB lưu lượng về sau).
+  # Detail cũ của các slug không fetch trong lượt này vẫn được gộp lại ở dưới.
+  $nowLocal = Get-Date
+  $fullRefresh = ($nowLocal.Hour % 4 -eq 0) -and ($nowLocal.Minute -lt 10)
   $slugTargets = [ordered]@{}
   foreach ($it in $items) {
     $s = [string]$it.slug
     if ($s) { $slugTargets[$s] = 1 }
   }
-  foreach ($s in $extraSlugs) { if ($s) { $slugTargets[$s] = 1 } }
-  Write-Log ("slug targets: list={0} + DB={1} -> {2}" -f $items.Count, $extraSlugs.Count, $slugTargets.Count)
+  if ($fullRefresh) {
+    foreach ($s in $extraSlugs) { if ($s) { $slugTargets[$s] = 1 } }
+  }
+  Write-Log ("slug targets: list={0} + DB={1} -> {2} (full={3})" -f $items.Count, $extraSlugs.Count, $slugTargets.Count, $fullRefresh)
 
   # Fetch detail từng phim ngay trên máy nhà. Runner chỉ đọc JSON này.
   $details = @{}
