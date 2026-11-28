@@ -41,8 +41,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         continue-on-error: true
         run: |
-          gh api "repos/${{ github.repository }}/contents/nc-latest.json?ref=nc-cache" \
-            --jq .content | base64 -d > nc-latest.json
+          # Dùng media type raw: file cache đã >1MB nên field .content của contents
+          # API bị rỗng (encoding=none), base64 -d sẽ tạo file 0 byte.
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/${{ github.repository }}/contents/nc-latest.json?ref=nc-cache" \
+            > nc-latest.json
           echo "cache bytes: $(wc -c < nc-latest.json)"
       - name: Chạy auto-sync
         env:

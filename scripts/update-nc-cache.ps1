@@ -60,12 +60,21 @@ try {
   $extraSlugs = @()
   try {
     $done = [uri]::EscapeDataString("Hoàn thành")
-    $q = "$sbUrl/rest/v1/movies?select=id,ophim_slug&type=neq.movie&epstatus=neq.$done&ophim_slug=not.is.null&order=id.desc&limit=40"
     $sbHeaders = @{ apikey = $sbAnon; "Authorization" = "Bearer $sbAnon" }
-    $rows = Invoke-WebRequest -Uri $q -Headers $sbHeaders -TimeoutSec 30 -UseBasicParsing
-    foreach ($row in ($rows.Content | ConvertFrom-Json)) {
-      $s = [string]$row.ophim_slug
-      if ($s) { $extraSlugs += $s }
+    # Lấy TẤT CẢ phim bộ đang chiếu có slug: auto-sync có thể sync bất kỳ phim
+    # nào trong page 1 của 3 nguồn, không chỉ 40 phim mới nhất trong DB.
+    for ($offset = 0; $offset -lt 1000; $offset += 500) {
+      $q = "$sbUrl/rest/v1/movies?select=id,ophim_slug&type=neq.movie&epstatus=neq.$done&ophim_slug=not.is.null&order=id.desc&limit=500&offset=$offset"
+      $rows = Invoke-WebRequest -Uri $q -Headers $sbHeaders -TimeoutSec 30 -UseBasicParsing
+      # KHÔNG bọc @(...): PS 5.1 ConvertFrom-Json trả cả mảng làm 1 object,
+      # bọc @() sẽ biến mỗi row thành cả danh sách slug nối bằng dấu cách.
+      $batchCount = 0
+      foreach ($row in ($rows.Content | ConvertFrom-Json)) {
+        $s = [string]$row.ophim_slug
+        if ($s) { $extraSlugs += $s }
+        $batchCount++
+      }
+      if ($batchCount -lt 500) { break }
     }
   } catch {
     Write-Log ("WARN không lấy được slug từ DB: {0}" -f $_.Exception.Message)
@@ -109,7 +118,7 @@ try {
         }
       }
     }
-    Start-Sleep -Milliseconds 150
+    Start-Sleep -Milliseconds 80
   }
   # Không bỏ cuộc vì vài detail lỗi: danh sách vẫn hữu ích để cập nhật mốc, và
   # runner có thể dùng lại detail cũ (đã validate tên/năm) khi bị Cloudflare chặn.
@@ -148,6 +157,8 @@ try {
       $oldPayload = [IO.File]::ReadAllText($target, [Text.Encoding]::UTF8) | ConvertFrom-Json
       if ($oldPayload.details) {
         foreach ($prop in $oldPayload.details.PSObject.Properties) {
+          # Bỏ key rác (slug bị nối cả danh sách do lỗi PS 5.1 ở bản cũ).
+          if ($prop.Name -notmatch '^[a-z0-9-]{2,120}$') { continue }
           if (-not $details.ContainsKey($prop.Name)) { $details[$prop.Name] = $prop.Value }
         }
       }
