@@ -387,6 +387,11 @@ function subFromLang(raw) {
   return "";
 }
 
+function slugify(s) {
+  return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
 // app-tail.js:durMinutes — "45 phút"/45/"1h 53m" -> số phút.
 function durMinutes(v) {
   const s = String(v === null || v === undefined ? "" : v).trim();
@@ -641,6 +646,8 @@ function buildNewPayload(movie, episodes, src, slug, meta) {
     // Giữ slug từng nguồn để các lần sync tập sau không phải search lại.
     // 4 field ratings + formats + dub đi cùng giống như bấm Lưu trong trang quản lý.
     extra: {
+      // Admin lưu extra.slug (web fallback về slug tiêu đề nếu thiếu).
+      slug: slug || slugify(movie.name),
       sourceSlug: { [src]: slug },
       ...((meta && meta.extra) || {}),
       ...(meta && meta.quality ? { formats: [meta.quality] } : {}),
