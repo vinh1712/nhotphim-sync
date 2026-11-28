@@ -92,7 +92,7 @@ async function saveState(state) {
 
 // Chỉ lấy các cột cần thiết — KHÔNG select=* (episodes/extra có row rất nặng).
 async function loadMoviesLite() {
-  const cols = "id,title,titleen,year,type,ep,poster,country,epstatus,currentep,totalep,ophim_slug,quality,rating,extra";
+  const cols = "id,title,titleen,year,type,ep,poster,backdrop,country,epstatus,currentep,totalep,ophim_slug,quality,rating,extra";
   const out = [];
   const PAGE = 500;
   for (let offset = 0; ; offset += PAGE) {
@@ -553,6 +553,7 @@ function metaPatchForMovie(m, sources, syncResult) {
   const details = {
     kk: sources && sources.kk && sources.kk.movie,
     vp: sources && sources.vp && sources.vp.movie,
+    nc: sources && sources.nc && sources.nc.movie,
   };
   const extra = parseExtra(m.extra) || {};
   const next = { ...extra };
@@ -590,12 +591,28 @@ function metaPatchForMovie(m, sources, syncResult) {
       break;
     }
   }
+  // Ảnh: detail đã chuẩn hóa ở cả 3 nguồn đều là thumb_url = poster (dọc),
+  // poster_url/backdrop_url = thumb (ngang). Sửa các row đời cũ bị lưu ngược.
+  // Không đụng poster/backdrop admin đã chọn khác hẳn với ảnh nguồn.
+  const imageFields = {};
+  const norm = details.vp || details.kk || details.nc;
+  if (norm) {
+    const goodPoster = norm.thumb_url || "";
+    const goodBackdrop = norm.poster_url || norm.backdrop_url || "";
+    const curPoster = m.poster || "", curBackdrop = m.backdrop || "";
+    if (goodPoster && goodBackdrop && goodPoster !== goodBackdrop) {
+      if (curPoster && curPoster === goodBackdrop) imageFields.poster = goodPoster;
+      if (curBackdrop && curBackdrop === goodPoster) imageFields.backdrop = goodBackdrop;
+      // Backdrop trùng hẳn poster là dấu hiệu chắc chắn bị gán nhầm ảnh dọc.
+      if (curPoster && curPoster === curBackdrop && curPoster !== goodPoster) imageFields.backdrop = goodBackdrop;
+    }
+  }
   // Admin ghi mốc này mỗi lần Lưu để web reload danh sách tập. auto-sync cũng
   // phải ghi khi sửa link/số tập, nếu không thẻ vẫn hiện số tập cũ dù DB đổi.
   if (syncResult && (syncResult.linksChanged || syncResult.hasNewEp)) {
     next.episodesRevision = Date.now();
   }
-  const fields = {};
+  const fields = { ...imageFields };
   if (JSON.stringify(next) !== JSON.stringify(extra)) fields.extra = next;
   if (!m.quality) {
     let q = normQuality(details.vp && details.vp.quality) || normQuality(details.kk && details.kk.quality);
