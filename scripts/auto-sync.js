@@ -728,6 +728,9 @@ async function main() {
   if (sweep) console.log(`Lượt ${state.__runs}: quét lại các trang đang quét (bỏ qua mốc modified) để không sót tập mới.`);
   const changed = [];
   const prevMarks = new Map(); // slug -> mốc CŨ, để hoàn tác nếu lượt này không kịp xử lý
+  // Phải nằm ở scope main(): finally ở cuối lượt đọc set này ngay cả khi try
+  // dừng sớm do lỗi. Để trong try sẽ gây ReferenceError khi có mốc pending.
+  const syncedKeys = new Set();
   const latestBySrc = {};
 
   const results = await Promise.allSettled(SOURCES.map(fetchLatest));
@@ -825,7 +828,6 @@ async function main() {
     console.log(`Đổi ${changed.length} mốc → ${targets.length} phim có trong DB; ${newCandidates.length} ứng viên mới KK/VP chưa có slug trong DB.`);
 
     const notifs = [];
-    const syncedKeys = new Set();
     let synced = 0;
     if (targets.length) {
       const epsMap = await loadEpisodesByIds(targets.map((m) => m.id));
