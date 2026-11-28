@@ -202,7 +202,9 @@ function ncTitleKey(s) {
 // "Phần 1" và "Phần 2" phải là 2 phim khác nhau — dedupKey bỏ số phần nên cần
 // giữ lại riêng khi so khớp lỏng (bỏ hậu tố "Thuyết minh"/"Vietsub"...).
 function partKey(s) {
-  const m = normalizeStr(String(s || "")).match(/(?:phan|season|mua)\s*(\d+)/);
+  // normalizeStr giữ dấu '-' ở slug (phan-1), nên đổi về dấu cách trước khi so.
+  const n = normalizeStr(String(s || "")).replace(/[-_]+/g, " ");
+  const m = n.match(/(?:phan|season|mua)\s*(\d+)/);
   return m ? m[1] : "";
 }
 function looseTitleMatch(a, b) {
@@ -220,8 +222,17 @@ function ncDetailMatches(m, mv) {
   if (dbYear && ncYear && Math.abs(dbYear - ncYear) > 1) return false;
   const dbTitles = [m.title, m.titleen].filter(Boolean);
   const ncTitles = [mv.name, mv.original_name].filter(Boolean);
+  if (dbTitles.some((a) => ncTitles.some((b) =>
+    ncTitleKey(a) === ncTitleKey(b) || looseTitleMatch(a, b)))) return true;
+  // DB đôi khi lưu tiêu đề bỏ "(Phần 1)" nhưng ophim_slug VẪN có "phan-1".
+  // Chỉ nhận khi slug và detail cùng số phần, và DB không có số phần riêng —
+  // không đoán mò kiểu "Phần 1" ↔ "Phần 2".
+  if (partKey(m.title) || partKey(m.titleen)) return false;
+  const slugPart = partKey(m.ophim_slug || "");
+  const ncPart = partKey(mv.name) || partKey(mv.original_name);
+  if (!slugPart || !ncPart || slugPart !== ncPart) return false;
   return dbTitles.some((a) => ncTitles.some((b) =>
-    ncTitleKey(a) === ncTitleKey(b) || looseTitleMatch(a, b)));
+    keysMatch(dedupKey(a), dedupKey(b))));
 }
 
 function isDuplicateMovie(candTitle, candTitleEn, candYear, existingList) {
