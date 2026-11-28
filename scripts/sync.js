@@ -227,10 +227,12 @@ function ncDetailMatches(m, mv) {
   // DB đôi khi lưu tiêu đề bỏ "(Phần 1)" nhưng ophim_slug VẪN có "phan-1".
   // Chỉ nhận khi slug và detail cùng số phần, và DB không có số phần riêng —
   // không đoán mò kiểu "Phần 1" ↔ "Phần 2".
-  if (partKey(m.title) || partKey(m.titleen)) return false;
   const slugPart = partKey(m.ophim_slug || "");
   const ncPart = partKey(mv.name) || partKey(mv.original_name);
   if (!slugPart || !ncPart || slugPart !== ncPart) return false;
+  // DB có thể ghi số phần ở titleen ("...(Season 1)") — chỉ nhận nếu cùng số.
+  const dbPart = partKey(m.title) || partKey(m.titleen);
+  if (dbPart && dbPart !== slugPart) return false;
   return dbTitles.some((a) => ncTitles.some((b) =>
     keysMatch(dedupKey(a), dedupKey(b))));
 }
