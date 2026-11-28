@@ -130,16 +130,19 @@ if (process.env.NGUONC_LIST_FILE) {
 // Map tên thể loại/quốc gia từ nguồn (tiếng Việt) sang mã nội bộ của web — copy
 // nguyên từ GENRE_IMPORT_MAP/COUNTRY_MAP trong file HTML admin để đồng bộ đúng chuẩn.
 const GENRE_IMPORT_MAP = {
-  "hành động": "action", "tình cảm": "romance", "hài hước": "comedy",
+  "hành động": "action", "tình cảm": "romance", "lãng mạn": "langMan", "hài hước": "comedy",
   "cổ trang": "costumes", "tâm lý": "psychology", "hình sự": "crime",
   "chiến tranh": "war", "thể thao": "sport", "võ thuật": "martial",
   "viễn tưởng": "fantasy", "phiêu lưu": "adventure", "khoa học viễn tưởng": "scifi", "khoa học": "scifi",
-  "kinh dị": "horror", "âm nhạc": "music", "thần thoại": "myth",
+  "kinh dị": "horror", "âm nhạc": "music",
   "tài liệu": "documentary", "gia đình": "family", "chính kịch": "drama",
-  "bí ẩn": "mystery", "học đường": "school", "kinh điển": "classic",
-  "18+": "adult", "anime": "anime", "hoạt hình": "anime", "tv shows": "tvshow",
+  "bí ẩn": "mystery", "học đường": "school",
+  "anime": "hoatHinh", "hoạt hình": "hoatHinh", "tv shows": "",
+  // Các thể loại cũ không còn trong bộ lọc web: không gán cho phim mới.
+  "thần thoại": "", "kinh điển": "", "18+": "",
 };
 const COUNTRY_IMPORT_MAP = {
+  // Copy đúng COUNTRY_MAP của admin — 14 quốc gia mới có mã RIÊNG, không gộp "us".
   "hàn quốc": "kr", "han quoc": "kr", "korea": "kr", "south korea": "kr", "south-korea": "kr", "han-quoc": "kr",
   "trung quốc": "cn", "trung quoc": "cn", "china": "cn", "trung-quoc": "cn",
   "đài loan": "tw", "dai loan": "tw", "taiwan": "tw", "dai-loan": "tw",
@@ -147,17 +150,24 @@ const COUNTRY_IMPORT_MAP = {
   "nhật bản": "jp", "nhat ban": "jp", "japan": "jp", "nhat-ban": "jp",
   "âu mỹ": "us", "au my": "us", "au-my": "us",
   "mỹ": "us", "my": "us", "usa": "us", "america": "us", "united states": "us", "united-states": "us",
-  "anh": "us", "uk": "us", "anh quốc": "us", "united kingdom": "us", "united-kingdom": "us",
-  "pháp": "us", "phap": "us", "france": "us",
-  "đức": "us", "duc": "us", "germany": "us",
-  "úc": "us", "uc": "us", "australia": "us",
-  "canada": "us", "tây ban nha": "us", "tay ban nha": "us", "spain": "us",
-  "ý": "us", "italy": "us", "nga": "us", "russia": "us",
-  "châu âu": "us", "chau au": "us", "europe": "us", "au-my-tay-au": "us",
-  "indonesia": "us", "philippines": "us", "malaysia": "us", "singapore": "us",
+  "châu âu": "us", "chau au": "us", "europe": "us", "au-my-tay-au": "us", "singapore": "us",
   "ấn độ": "in", "an do": "in", "india": "in",
   "việt nam": "vn", "viet nam": "vn", "vietnam": "vn", "viet-nam": "vn",
   "thái lan": "th", "thai lan": "th", "thailand": "th", "thai-lan": "th",
+  "anh": "gb", "uk": "gb", "anh quốc": "gb", "united kingdom": "gb", "united-kingdom": "gb", "england": "gb",
+  "pháp": "fr", "phap": "fr", "france": "fr",
+  "canada": "ca",
+  "nga": "ru", "russia": "ru", "russian": "ru",
+  "philippines": "ph",
+  "úc": "au", "uc": "au", "australia": "au",
+  "đức": "de", "duc": "de", "germany": "de",
+  "tây ban nha": "es", "tay ban nha": "es", "spain": "es",
+  "ý": "it", "italy": "it",
+  "thổ nhĩ kỳ": "tr", "tho nhi ky": "tr", "turkey": "tr", "turkiye": "tr",
+  "indonesia": "id",
+  "malaysia": "mal",
+  "brazil": "br", "brasil": "br",
+  "hà lan": "nl", "ha lan": "nl", "netherlands": "nl", "holland": "nl",
 };
 
 // ---------- helpers ----------
@@ -434,6 +444,10 @@ async function kkDetail(slug) {
         country: d.movie.country || [],
         episode_current: d.movie.episode_current || "",
         episode_total: parseInt(d.movie.episode_total) || 0,
+        // Giữ lại để auto-sync tự điền TMDB/IMDb + badge chất lượng như admin.
+        tmdb: d.movie.tmdb || null, imdb: d.movie.imdb || null,
+        tmdb_id: d.movie.tmdb_id || "", imdb_id: d.movie.imdb_id || "",
+        type: d.movie.type || "", quality: d.movie.quality || "",
       },
       episodes: (d.episodes || []).map((sv) => ({
         server_name: sv.server_name || "KKPhim Server",
@@ -524,6 +538,9 @@ async function vpDetail(slug) {
         category: m.category || [],
         episode_current: m.episode_current || "",
         episode_total: parseInt(m.episode_total) || (d.episodes?.[0]?.server_data?.length || 0),
+        // VodPhim là nguồn duy nhất có bản 4K thật → ưu tiên quality của nó.
+        tmdb: m.tmdb || null, imdb: m.imdb || null,
+        tmdb_id: m.tmdb_id || "", quality: m.quality || "",
       },
       episodes: (d.episodes || []).map((sv) => ({
         server_name: sv.server_name || "VodPhim Server",
@@ -770,6 +787,8 @@ function buildAllSourcesUpdate(m, sources) {
   };
   return {
     fields,
+    // Để auto-sync lấy TMDB/IMDb/quality từ detail đã fetch, không gọi API thêm.
+    sources,
     curNum,
     ep,
     hasNewEp: curNum > (parseInt(m.currentep) || 0),

@@ -57,6 +57,9 @@ jobs:
           AUTO_ADD_MIN_YEAR: "2026"
           SOURCE_PAGES: "3"
           MAX_SYNC_MOVIES: "24"
+          # Tùy chọn: thêm secret TMDB_API_KEY để lấy điểm TMDb khi API nguồn trả 0.
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY || 'trilogy' }}
           SWEEP_EVERY: "4"
           FORCE_SWEEP: ${{ inputs.force_sweep && '1' || '0' }}
         run: node scripts/auto-sync.js

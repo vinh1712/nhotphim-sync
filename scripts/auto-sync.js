@@ -7,6 +7,9 @@
 //      (NguonC -> link, KKPhim -> link2, VodPhim -> link3; không thay thế chéo).
 //   4. Phim chưa có -> thêm tối đa 1 phim Trung Quốc (năm >= 2026) mỗi lượt,
 //      CHỈ lấy từ KKPhim/VodPhim (NguonC bị Cloudflare chặn trên runner).
+//   5. Tự điền TMDB/IMDb (extra.tmdbId/tmdbScore/imdbId/imdbScore), Chất lượng
+//      (movies.quality = 4K/HD), duration/director/trailer, sub chuẩn admin và
+//      mốc episodesRevision khi sửa tập — GIỐNG nút/trình soạn trong trang quản lý.
 //
 // Lần chạy đầu CHỈ ghi mốc (baseline), không import hàng loạt.
 // Lịch thực tế: 30 phút/lượt (khung :00/:30) do máy nhà dispatch.
@@ -22,6 +25,8 @@
 //   SOURCE_PAGES                        số trang đọc mỗi nguồn (mặc định 3)
 //   MAX_SYNC_MOVIES                     số phim sync / lượt (mặc định 24)
 //   SWEEP_EVERY                         mỗi N lượt quét lại bỏ qua mốc (mặc định 4 = 2h)
+//   TMDB_API_KEY                        (tùy chọn) lấy điểm TMDb khi nguồn trả 0
+//   OMDB_API_KEY                        (tùy chọn, mặc định key demo "trilogy")
 //   NGUONC_BASE / KKPHIM_BASE / VODPHIM_BASE  (tùy chọn, dùng khi test)
 
 const S = require("./sync.js");
@@ -47,6 +52,8 @@ const AUTO_ADD_COUNTRY = (process.env.AUTO_ADD_COUNTRY || "cn").toLowerCase(); /
 const SOURCE_FAIL_LIMIT = 2; // 1 nguồn lỗi 2 lần liên tiếp -> bỏ nguồn đó trong lượt này
 const SWEEP_EVERY = parseInt(process.env.SWEEP_EVERY) || 4; // mỗi 4 lượt (2h) quét lại các trang đang quét
 const NC_FRESH_MS = 45 * 60 * 1000; // cache nc-cache tươi trong 45 phút
+const TMDB_API_KEY = process.env.TMDB_API_KEY || "";   // v3 key hoặc Read Access Token
+const OMDB_API_KEY = process.env.OMDB_API_KEY || "trilogy"; // key demo như trang admin
 
 const SOURCES = [
   { src: "nc", url: `${NGUONC_BASE}/films/phim-moi-cap-nhat?page={page}`, referer: "https://phim.nguonc.com/" },
@@ -82,7 +89,7 @@ async function saveState(state) {
 
 // Chỉ lấy các cột cần thiết — KHÔNG select=* (episodes/extra có row rất nặng).
 async function loadMoviesLite() {
-  const cols = "id,title,titleen,year,type,ep,poster,country,epstatus,currentep,totalep,ophim_slug,extra";
+  const cols = "id,title,titleen,year,type,ep,poster,country,epstatus,currentep,totalep,ophim_slug,quality,rating,extra";
   const out = [];
   const PAGE = 500;
   for (let offset = 0; ; offset += PAGE) {
@@ -302,6 +309,7 @@ async function detailKK(slug) {
         category: m.category || [], country: m.country || [], lang: m.lang || "",
         episode_current: m.episode_current || "", episode_total: parseInt(m.episode_total) || 0,
       },
+      raw: m, // giữ tmdb/imdb/quality thô để tự điền như trang quản lý
       episodes: (d.episodes || []).map((sv) => ({
         server_name: sv.server_name || "KKPhim Server",
         server_data: (sv.server_data || []).map((ep) => ({ name: ep.name || "", link_embed: ep.link_embed || "", link_m3u8: ep.link_m3u8 || "" })),
@@ -326,6 +334,7 @@ async function detailVP(slug) {
         category: m.category || [], country: m.country || [], lang: m.lang || "",
         episode_current: m.episode_current || "", episode_total: parseInt(m.episode_total) || 0,
       },
+      raw: m, // VodPhim là nguồn duy nhất có bản 4K thật
       episodes: (d.episodes || []).map((sv) => ({
         server_name: sv.server_name || "VodPhim Server",
         server_data: (sv.server_data || []).map((ep) => ({ name: ep.name || "", link_embed: ep.link_embed || "", link_m3u8: ep.link_m3u8 || "" })),
@@ -352,30 +361,260 @@ function isAllowedCountry(country) {
 // Giữ alias cũ để không phá test/code gọi isKorean.
 const isKorean = isAllowedCountry;
 
-function buildNewPayload(movie, episodes, src, slug) {
+// ---------- Tự điền TMDB/IMDb + Chất lượng (theo đúng luồng trang quản lý) ----------
+// Admin lưu 4 field trong extra.{tmdbId,tmdbScore,imdbId,imdbScore} và badge ở
+// movies.quality. Ở đây lấy từ detail KKPhim/VodPhim (đã có sẵn khi sync), có
+// fallback OMDb cho IMDb và (nếu có secret TMDB_API_KEY) fallback điểm TMDb.
+const META_KEYS = ["tmdbId", "tmdbScore", "imdbId", "imdbScore"];
+
+// app.js:subFromLang — phân biệt Lồng tiếng / Thuyết minh / tổ hợp, không gộp sai.
+function subFromLang(raw) {
+  const s = String(raw || "").toLowerCase();
+  const sub = /vietsub|phụ đề|phu de|\bsub\b/.test(s);
+  const tm = /thuyết minh|thuyet minh/.test(s);
+  const lt = /lồng tiếng|long tieng/.test(s);
+  if (tm && sub) return "Thuyết minh + Vietsub";
+  if (lt && sub) return "Lồng tiếng + Vietsub";
+  if (tm) return "Thuyết minh";
+  if (lt) return "Lồng tiếng";
+  if (sub) return "Vietsub";
+  return "";
+}
+
+// app-tail.js:durMinutes — "45 phút"/45/"1h 53m" -> số phút.
+function durMinutes(v) {
+  const s = String(v === null || v === undefined ? "" : v).trim();
+  if (!s) return "";
+  const hm = s.match(/(\d+)\s*h(?:\s*(\d+)\s*m)?/i);
+  if (hm) return String(parseInt(hm[1], 10) * 60 + parseInt(hm[2] || 0, 10));
+  const m = s.match(/(\d+)\s*(?:ph[uú]t|phut|minutes?|mins?|m)\b/i);
+  if (m) return m[1];
+  return /^\d+$/.test(s) ? s : "";
+}
+
+function normQuality(raw) {
+  const s = String(raw || "").trim().toUpperCase().replace(/\s+/g, "");
+  if (s.includes("4K")) return "4K";
+  if (s.includes("FHD") || s.includes("FULLHD") || s === "HD") return "HD";
+  return ""; // CAM/SD/... → để trống, web tự suy
+}
+
+function pickScore(obj, keys) {
+  if (!obj) return "";
+  for (const k of keys) {
+    if (obj[k] === null || obj[k] === undefined || obj[k] === "") continue;
+    const v = parseFloat(obj[k]);
+    if (v > 0 && v <= 10) return v.toFixed(1);
+  }
+  return "";
+}
+
+function ratingsFromRaw(raw) {
+  if (!raw) return {};
+  const tm = raw.tmdb || {}, im = raw.imdb || {};
+  const tid = String(tm.id || raw.tmdb_id || "").replace(/^(tv|movie)[-:]?/i, "");
+  const iid = String(im.id || raw.imdb_id || raw.imdbId || "").trim();
+  // 3 nguồn dùng tên field khác nhau: đọc cả object con lẫn field trên movie.
+  const ts = pickScore(tm, ["vote_average", "voteAverage", "rating", "score"])
+    || pickScore(raw, ["tmdb_score", "tmdbScore", "vote_average"]);
+  const is = pickScore(im, ["vote_average", "rating", "imdbRating", "imdb_rating", "score"])
+    || pickScore(raw, ["imdb_score", "imdbScore"]);
+  const out = {};
+  // VodPhim trả type "movie"/"theater" cho phim lẻ — chuẩn hóa trước khi chọn
+  // prefix, nếu không tmdbId sẽ bị ghi thành tv123 (sai như bản admin cũ).
+  const single = ["single", "movie", "theater"].includes(String(raw.type || "").toLowerCase());
+  if (/^\d+$/.test(tid)) out.tmdbId = (/movie/i.test(String(tm.type)) || single ? "movie" : "tv") + tid;
+  if (ts) out.tmdbScore = ts;
+  if (/^tt\d+$/i.test(iid)) out.imdbId = iid;
+  if (is) out.imdbScore = is;
+  return out;
+}
+
+async function fetchTmdbScore(tmdbId) {
+  const mm = TMDB_API_KEY && String(tmdbId || "").match(/^(tv|movie)(\d+)$/i);
+  if (!mm) return ""; // không có key thì giữ điểm từ API nguồn (thường là 0)
+  try {
+    const url = `https://api.themoviedb.org/3/${mm[1]}/${mm[2]}?language=vi-VN${TMDB_API_KEY.length > 40 ? "" : "&api_key=" + encodeURIComponent(TMDB_API_KEY)}`;
+    return pickScore(await fetchJson(url, 8000), ["vote_average"]);
+  } catch (e) { return ""; }
+}
+
+// Port luồng kiểm tra OMDb của admin: tên phải KHỚP Y HỆT, không nhận tập/phụ,
+// năm phải khớp (±1, chấp nhận "2019-2022"/"2021-"). Tránh gán nhầm IMDb cho
+// phim tên chung (vd "Crash Season 2" trúng phim Crash 2004).
+function omdbNorm(s) {
+  return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+}
+function omdbYearOk(omdbYear, target) {
+  if (!target) return true;
+  const t = parseInt(target, 10); if (!Number.isFinite(t)) return true;
+  const s = String(omdbYear || "");
+  const a = parseInt(s, 10); if (!Number.isFinite(a)) return true;
+  const b = parseInt(s.split("-")[1] || "", 10);
+  const end = Number.isFinite(b) ? b : (s.endsWith("-") ? 9999 : a);
+  return t >= a - 1 && t <= end + 1;
+}
+function omdbNames(titleEn, title) {
+  const out = [];
+  const add = (s) => { s = String(s || "").trim().replace(/\s+/g, " "); if (s && out.indexOf(s) < 0) out.push(s); };
+  const strip = (n) => n
+    .replace(/\s*[\(（][^)）]*[\)）]\s*$/g, "")
+    .replace(/\s*[-–—:.]?\s*(?:19|20)\d{2}\s*$/g, "")
+    .replace(/\s*[\(（]\s*(?:season|phần|part|ss|pt)\s*\d{1,2}\s*[\)）]/ig, " ")
+    .replace(/\s+(?:season|phần|part|ss|pt)\s*\d{1,2}\s*$/ig, "")
+    .replace(/\s{2,}/g, " ").trim();
+  add(titleEn); add(title);
+  for (const n of out.slice()) {
+    let c = n;
+    for (let i = 0; i < 3; i++) { const d = strip(c); if (!d || d === c) break; add(d); c = d; }
+  }
+  return out;
+}
+function omdbAccept(j, cand, year) {
+  if (!j || j.Response !== "True" || !j.imdbID || j.Type === "episode") return false;
+  if (omdbNorm(j.Title) !== omdbNorm(cand)) return false;
+  if (!/^\d+(\.\d+)?$/.test(String(j.imdbRating || ""))) return false;
+  return omdbYearOk(j.Year, year);
+}
+async function omdbFast(titleEn, title, year) {
+  const api = (q) => `https://www.omdbapi.com/?apikey=${encodeURIComponent(OMDB_API_KEY)}&${q}`;
+  const names = omdbNames(titleEn, title).slice(0, 3);
+  for (const name of names) {
+    try {
+      const q = `t=${encodeURIComponent(name)}${year ? "&y=" + encodeURIComponent(year) : ""}`;
+      const d = await fetchJson(api(q), 8000);
+      if (!omdbAccept(d, name, year)) continue;
+      return { imdbId: d.imdbID, imdbScore: pickScore(d, ["imdbRating"]) };
+    } catch (e) {
+      console.warn(`  OMDb lỗi (${name}): ${e.message}`);
+    }
+  }
+  // Tìm kiếm chỉ nhận kết quả tên y hệt — vẫn không lấy phim phụ/episode.
+  if (names.length) {
+    try {
+      const s = await fetchJson(api(`s=${encodeURIComponent(names[0])}`), 8000);
+      const cands = ((s && s.Search) || []).filter((x) => x.Type !== "episode" && omdbNorm(x.Title) === omdbNorm(names[0])).slice(0, 3);
+      for (const c of cands) {
+        const d = await fetchJson(api(`i=${encodeURIComponent(c.imdbID)}`), 8000);
+        if (omdbAccept(d, names[0], year)) return { imdbId: d.imdbID, imdbScore: pickScore(d, ["imdbRating"]) };
+      }
+    } catch (e) { console.warn(`  OMDb search lỗi: ${e.message}`); }
+  }
+  return null;
+}
+
+// details = { kk: rawMovieKK, vp: rawMovieVP }. Dùng cho phim MỚI (có OMDb fallback).
+async function metaFromDetails(details, info = {}) {
+  const got = {};
+  for (const src of ["kk", "vp"]) {
+    const r = ratingsFromRaw(details[src]);
+    for (const k of META_KEYS) if (!got[k] && r[k]) got[k] = r[k];
+  }
+  if (info.omdb !== false && (!got.imdbId || !got.imdbScore)) {
+    const hit = await omdbFast(info.titleEn || info.title, info.title, info.year);
+    if (hit) for (const k of ["imdbId", "imdbScore"]) if (!got[k] && hit[k]) got[k] = hit[k];
+  }
+  if (got.tmdbId && !got.tmdbScore) {
+    const s = await fetchTmdbScore(got.tmdbId);
+    if (s) got.tmdbScore = s;
+  }
+  const vpRaw = details.vp, kkRaw = details.kk;
+  const extra = { ...got };
+  // Các field chi tiết admin có khi bấm Lưu — auto-add trước đây để trống hết.
+  const raw = vpRaw || kkRaw || {};
+  const mins = durMinutes(raw.time || raw.duration || raw.thoi_luong);
+  if (mins) extra.duration = `${mins} phút`;
+  const director = scalar(raw.director);
+  if (director) extra.director = director;
+  let cast = Array.isArray(raw.cast) ? raw.cast.map(scalar).filter(Boolean) : scalar(raw.cast);
+  if (Array.isArray(cast) ? cast.length : cast) extra.cast = cast;
+  const trailer = scalar(raw.trailer_url || raw.trailer);
+  if (trailer) extra.trailer = trailer;
+  let quality = normQuality(vpRaw && vpRaw.quality) || normQuality(kkRaw && kkRaw.quality);
+  // 4K chỉ xem được qua SV3; không có VodPhim thì hạ về HD như admin.
+  if (quality === "4K" && !vpRaw) quality = "HD";
+  return { extra, quality: quality || "", rating: got.imdbScore || got.tmdbScore || "N/A" };
+}
+
+// Dùng cho phim ĐÃ CÓ: chỉ lấp field còn trống, KHÔNG ghi đè lựa chọn của admin.
+function metaPatchForMovie(m, sources, syncResult) {
+  const details = {
+    kk: sources && sources.kk && sources.kk.movie,
+    vp: sources && sources.vp && sources.vp.movie,
+  };
+  const extra = parseExtra(m.extra) || {};
+  const next = { ...extra };
+  for (const src of ["kk", "vp"]) {
+    const r = ratingsFromRaw(details[src]);
+    for (const k of META_KEYS) if (!next[k] && r[k]) next[k] = r[k];
+  }
+  // Chi tiết bị thiếu ở phim cũ/admin thêm thủ công — lấp từ detail đã fetch.
+  const raw = details.vp || details.kk || {};
+  if (!next.duration) {
+    const mins = durMinutes(raw.time || raw.duration || raw.thoi_luong);
+    if (mins) next.duration = `${mins} phút`;
+  }
+  if (!next.director) {
+    const d = scalar(raw.director);
+    if (d) next.director = d;
+  }
+  if (!next.cast) {
+    const c = Array.isArray(raw.cast) ? raw.cast.map(scalar).filter(Boolean) : scalar(raw.cast);
+    if (Array.isArray(c) ? c.length : c) next.cast = c;
+  }
+  if (!next.trailer) {
+    const t = scalar(raw.trailer_url || raw.trailer);
+    if (t) next.trailer = t;
+  }
+  // Admin ghi mốc này mỗi lần Lưu để web reload danh sách tập. auto-sync cũng
+  // phải ghi khi sửa link/số tập, nếu không thẻ vẫn hiện số tập cũ dù DB đổi.
+  if (syncResult && (syncResult.linksChanged || syncResult.hasNewEp)) {
+    next.episodesRevision = Date.now();
+  }
+  const fields = {};
+  if (JSON.stringify(next) !== JSON.stringify(extra)) fields.extra = next;
+  if (!m.quality) {
+    let q = normQuality(details.vp && details.vp.quality) || normQuality(details.kk && details.kk.quality);
+    if (q === "4K" && !details.vp) q = "HD";
+    if (q) fields.quality = q;
+  }
+  if ((!m.rating || m.rating === "N/A") && (next.imdbScore || next.tmdbScore)) {
+    fields.rating = next.imdbScore || next.tmdbScore;
+  }
+  return fields;
+}
+
+function buildNewPayload(movie, episodes, src, slug, meta) {
   const isSingle = movie.type === "single";
   const serverData = pickVietsubServerData(episodes);
   const genres = (movie.category || []).map((g) => GENRE_IMPORT_MAP[String((g && g.name) || "").toLowerCase()]).filter(Boolean).join(",");
   const countryName = String((movie.country && movie.country[0] && movie.country[0].name) || "").toLowerCase();
   const countrySlug = String((movie.country && movie.country[0] && movie.country[0].slug) || "").toLowerCase();
   const countryVal = COUNTRY_IMPORT_MAP[countryName] || COUNTRY_IMPORT_MAP[countrySlug] || "kr";
-  const sub = /thuyet minh|thuyết minh|lồng tiếng|long tieng/i.test(movie.lang || "") ? "Thuyết minh" : "Vietsub";
+  const sub = subFromLang(movie.lang) || "Vietsub"; // giống app.js:subFromLang
   const slot = src === "nc" ? "link" : src === "kk" ? "link2" : "link3";
   const first = serverData[0] || {};
 
   const payload = {
     title: movie.name || "", titleen: movie.origin_name || "", year: movie.year || "",
-    genre: genres, country: countryVal, type: isSingle ? "movie" : "series", rating: "N/A", sub,
+    genre: genres, country: countryVal, type: isSingle ? "movie" : "series",
+    rating: (meta && meta.rating) || "N/A", quality: (meta && meta.quality) || null, sub,
     poster: movie.thumb_url || "", backdrop: movie.poster_url || movie.backdrop_url || null,
     description: String(movie.content || "").replace(/<[^>]*>/g, ""),
-    videosource: null,
+    videosource: isSingle ? "dual" : null, // admin cũng ghi "dual" cho phim lẻ
     embedurl: src === "nc" ? (first.link_embed || null) : null,
     embedurl2: src === "kk" ? (first.link_embed || null) : null,
     embedurl3: src === "vp" ? (first.link_embed || null) : null,
     ophim_slug: src === "nc" ? slug : null,
     series_group: null, part_number: null,
     // Giữ slug từng nguồn để các lần sync tập sau không phải search lại.
-    extra: { sourceSlug: { [src]: slug } },
+    // 4 field ratings + formats đi cùng giống như bấm Lưu trong trang quản lý.
+    extra: {
+      sourceSlug: { [src]: slug },
+      ...((meta && meta.extra) || {}),
+      ...(meta && meta.quality ? { formats: [meta.quality] } : {}),
+    },
   };
 
   if (isSingle) {
@@ -443,7 +682,7 @@ async function addNewMovies(candidates, state, movies) {
     if (failures[it.src] >= SOURCE_FAIL_LIMIT) continue;
     checked++;
     try {
-      const { movie, episodes } = await DETAILERS[it.src](it.slug);
+      const { movie, episodes, raw } = await DETAILERS[it.src](it.slug);
       if (!movie || !movie.name) { failures[it.src]++; continue; }
       if ((parseInt(movie.year) || 0) < MIN_YEAR) continue;
       if (!isAllowedCountry(movie.country)) {
@@ -454,11 +693,18 @@ async function addNewMovies(candidates, state, movies) {
         console.log(`  = Bỏ qua (đã có trong DB): ${movie.name}`);
         continue;
       }
-      const payload = buildNewPayload(movie, episodes, it.src, it.slug);
+      const meta = await metaFromDetails({ [it.src]: raw }, {
+        title: movie.name, titleEn: movie.origin_name, year: movie.year,
+      });
+      const payload = buildNewPayload(movie, episodes, it.src, it.slug, meta);
       if (!payload.title) continue;
       if (await insertMovie(payload)) {
         added++;
-        console.log(`  ${DRY_RUN ? "[DRY_RUN] sẽ thêm" : "+"} Phim mới [${it.src}]: ${payload.title} (${payload.year})`);
+        const tags = [
+          ...META_KEYS.filter((k) => meta.extra[k]).map((k) => k.replace("Score", "")),
+          meta.quality ? `CL:${meta.quality}` : "",
+        ].filter(Boolean);
+        console.log(`  ${DRY_RUN ? "[DRY_RUN] sẽ thêm" : "+"} Phim mới [${it.src}]: ${payload.title} (${payload.year})${tags.length ? " | tự điền: " + tags.join(", ") : ""}`);
       }
     } catch (e) {
       failures[it.src]++;
@@ -591,6 +837,9 @@ async function main() {
           );
           const result = await syncFromAllSources(full);
           if (!result) continue;
+          // Metadata lấy luôn từ detail đã fetch ở syncFromAllSources — không gọi
+          // API thêm. Chỉ lấp chỗ trống, không đè giá trị admin đã chọn.
+          const metaPatch = metaPatchForMovie(m, result.sources, result);
           if (await patchMovie(m.id, result.fields)) {
             synced++;
             for (const key of (itemKeysByMovieId.get(m.id) || [])) syncedKeys.add(key);
@@ -600,6 +849,9 @@ async function main() {
             } else if (result.linksChanged) {
               console.log(`  ~ Chỉ đổi link (số tập giữ nguyên): ${m.title}`);
             }
+          }
+          if (Object.keys(metaPatch).length && await patchMovie(m.id, metaPatch)) {
+            console.log(`  + Tự điền TMDB/IMDb/CL cho ${m.title}: ${Object.keys(metaPatch).join(", ")}`);
           }
         } catch (e) {
           console.warn(`  Lỗi sync ${m.title}: ${e.message}`);
@@ -638,4 +890,5 @@ if (require.main === module) {
 module.exports = {
   modTime, findMovie, buildNewPayload, isKorean, isAllowedCountry, countryCodes,
   fetchLatest, withNcSlug, SOURCES, addNewMovies,
+  normQuality, ratingsFromRaw, metaFromDetails, metaPatchForMovie,
 };
