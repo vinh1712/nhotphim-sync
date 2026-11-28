@@ -36,24 +36,28 @@ try {
   # Ghi ra file rồi đọc lại bằng UTF-8: PS 5.1 tự đo charset sai, làm tên phim
   # bị mojibake ("Cá»™ng...") -> findNcSlugFromCache khớp tên không được.
   $tmpList = Join-Path $env:TEMP "nhotphim-nc-list.json"
-  $listUrl = "https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=1"
-  $gotList = $false
-  for ($attempt = 1; $attempt -le 3 -and -not $gotList; $attempt++) {
-    try {
-      if (Test-Path -LiteralPath $tmpList) { Remove-Item -LiteralPath $tmpList -Force }
-      Invoke-WebRequest -Uri $listUrl -Headers $headers -TimeoutSec 30 -UseBasicParsing -OutFile $tmpList
-      if (-not (Test-Path -LiteralPath $tmpList)) { throw "Không tải được danh sách NguonC" }
-      $gotList = $true
-    } catch {
-      if ($attempt -eq 3) { throw }
-      Write-Log ("WARN list attempt {0}: {1}" -f $attempt, $_.Exception.Message)
-      Start-Sleep -Milliseconds (1000 * $attempt)
+  $pages = if ($env:SOURCE_PAGES) { [int]$env:SOURCE_PAGES } else { 3 }
+  $items = @()
+  for ($page = 1; $page -le $pages; $page++) {
+    $listUrl = "https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=$page"
+    $gotList = $false
+    for ($attempt = 1; $attempt -le 3 -and -not $gotList; $attempt++) {
+      try {
+        if (Test-Path -LiteralPath $tmpList) { Remove-Item -LiteralPath $tmpList -Force }
+        Invoke-WebRequest -Uri $listUrl -Headers $headers -TimeoutSec 30 -UseBasicParsing -OutFile $tmpList
+        if (-not (Test-Path -LiteralPath $tmpList)) { throw "Không tải được danh sách NguonC" }
+        $gotList = $true
+      } catch {
+        if ($attempt -eq 3) { throw }
+        Write-Log ("WARN list page {0} attempt {1}: {2}" -f $page, $attempt, $_.Exception.Message)
+        Start-Sleep -Milliseconds (1000 * $attempt)
+      }
     }
+    $data = [IO.File]::ReadAllText($tmpList, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    foreach ($it in ($data.items)) { $items += $it }
   }
-
-  $data = [IO.File]::ReadAllText($tmpList, [Text.Encoding]::UTF8) | ConvertFrom-Json
-  $items = @($data.items)
   if (-not $items.Count) { throw "Không có items" }
+  Write-Log ("list items: {0} tu {1} trang" -f $items.Count, $pages)
 
   # Ngoài page 1, nạp thêm detail cho các phim bộ đang chiếu đã có ophim_slug
   # trong DB — để SV1 vẫn có link khi phim được sync nhờ mốc đổi của KK/VodPhim.
@@ -86,7 +90,7 @@ try {
     if ($s) { $slugTargets[$s] = 1 }
   }
   foreach ($s in $extraSlugs) { if ($s) { $slugTargets[$s] = 1 } }
-  Write-Log ("slug targets: page1={0} + DB={1} -> {2}" -f $items.Count, $extraSlugs.Count, $slugTargets.Count)
+  Write-Log ("slug targets: list={0} + DB={1} -> {2}" -f $items.Count, $extraSlugs.Count, $slugTargets.Count)
 
   # Fetch detail từng phim ngay trên máy nhà. Runner chỉ đọc JSON này.
   $details = @{}

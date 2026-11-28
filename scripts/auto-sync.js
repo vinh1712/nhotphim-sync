@@ -1,7 +1,7 @@
 // Auto-sync NHẸ cho NhotPhim — chạy ngầm bằng GitHub Actions, không cần mở admin.
 //
 // Khác với scripts/sync.js (quét toàn bảng lúc 22h), script này chỉ:
-//   1. Đọc page 1 của danh sách "phim mới cập nhật" của NguonC / KKPhim / VodPhim.
+//   1. Đọc NHIỀU TRANG (mặc định 3) danh sách "phim mới cập nhật" của 3 nguồn.
 //   2. So mốc modified.time với mốc đã lưu ở bảng public.auto_sync_state.
 //   3. Phim đã có trong DB -> sync 3 server RIÊNG BIỆT bằng helper của sync.js
 //      (NguonC -> link, KKPhim -> link2, VodPhim -> link3; không thay thế chéo).
@@ -19,7 +19,9 @@
 //   AUTO_ADD_MIN_YEAR                   mặc định 2026
 //   AUTO_ADD_COUNTRY                    mã quốc gia cần thêm, mặc định "cn" (Trung Quốc)
 //   MAX_ADD_PER_RUN / MAX_ADD_DETAILS   số phim thêm / số detail tối đa mỗi lượt
-//   SWEEP_EVERY                         mỗi N lượt quét lại page 1 bỏ qua mốc (mặc định 4 = 2h)
+//   SOURCE_PAGES                        số trang đọc mỗi nguồn (mặc định 3)
+//   MAX_SYNC_MOVIES                     số phim sync / lượt (mặc định 24)
+//   SWEEP_EVERY                         mỗi N lượt quét lại bỏ qua mốc (mặc định 4 = 2h)
 //   NGUONC_BASE / KKPHIM_BASE / VODPHIM_BASE  (tùy chọn, dùng khi test)
 
 const S = require("./sync.js");
@@ -36,19 +38,20 @@ const NGUONC_BASE = process.env.NGUONC_BASE || "https://phim.nguonc.com/api";
 const KKPHIM_BASE = process.env.KKPHIM_BASE || "https://phimapi.com";
 const VODPHIM_BASE = process.env.VODPHIM_BASE || "https://api.xink.pro/api/content";
 
-const MAX_SYNC_MOVIES = parseInt(process.env.MAX_SYNC_MOVIES) || 8; // phim đã có sync / lượt
+const SOURCE_PAGES = parseInt(process.env.SOURCE_PAGES) || 3;       // số trang danh sách mỗi nguồn
+const MAX_SYNC_MOVIES = parseInt(process.env.MAX_SYNC_MOVIES) || 24; // phim đã có sync / lượt
 const MAX_ADD_PER_RUN = parseInt(process.env.MAX_ADD_PER_RUN) || 1; // phim mới / lượt
 const MAX_DETAILS = parseInt(process.env.MAX_ADD_DETAILS) || 12;    // giới hạn gọi detail / lượt
 const MIN_YEAR = parseInt(process.env.AUTO_ADD_MIN_YEAR) || 2026;
 const AUTO_ADD_COUNTRY = (process.env.AUTO_ADD_COUNTRY || "cn").toLowerCase(); // cn = Trung Quốc
 const SOURCE_FAIL_LIMIT = 2; // 1 nguồn lỗi 2 lần liên tiếp -> bỏ nguồn đó trong lượt này
-const SWEEP_EVERY = parseInt(process.env.SWEEP_EVERY) || 4; // mỗi 4 lượt (2h) quét lại page 1
+const SWEEP_EVERY = parseInt(process.env.SWEEP_EVERY) || 4; // mỗi 4 lượt (2h) quét lại các trang đang quét
 const NC_FRESH_MS = 45 * 60 * 1000; // cache nc-cache tươi trong 45 phút
 
 const SOURCES = [
-  { src: "nc", url: `${NGUONC_BASE}/films/phim-moi-cap-nhat?page=1`, referer: "https://phim.nguonc.com/" },
-  { src: "kk", url: `${KKPHIM_BASE}/danh-sach/phim-moi-cap-nhat?page=1`, referer: "https://phimapi.com/" },
-  { src: "vp", url: `${VODPHIM_BASE}/phim-moi-cap-nhat?page=1`, referer: "https://vodphim.com/" },
+  { src: "nc", url: `${NGUONC_BASE}/films/phim-moi-cap-nhat?page={page}`, referer: "https://phim.nguonc.com/" },
+  { src: "kk", url: `${KKPHIM_BASE}/danh-sach/phim-moi-cap-nhat?page={page}`, referer: "https://phimapi.com/" },
+  { src: "vp", url: `${VODPHIM_BASE}/phim-moi-cap-nhat?page={page}`, referer: "https://vodphim.com/" },
 ];
 
 // ---------- Supabase ----------
@@ -119,7 +122,7 @@ function modTime(it) {
 
 function mapLatest(cfg, d) {
   const list = (d && (d.items || (d.data && d.data.items))) || [];
-  return list.slice(0, 30).map((it) => ({
+  return list.slice(0, 200).map((it) => ({
     src: cfg.src,
     slug: String(it.slug || ""),
     modified: modTime(it),
@@ -164,7 +167,8 @@ async function fetchLatest(cfg) {
     }
 
     try {
-      return mapLatest(cfg, await fetchNcJson(cfg.url, cfg.referer));
+      const url = cfg.url.replace("{page}", "1");
+      return mapLatest(cfg, await fetchNcJson(url, cfg.referer));
     } catch (e) {
       if (cached && Array.isArray(cached.items)) {
         console.warn(`[nc] gọi trực tiếp lỗi (${e.message}) → dùng danh sách cache cũ để sync các tập đã biết.`);
@@ -173,7 +177,25 @@ async function fetchLatest(cfg) {
       throw e;
     }
   }
-  return mapLatest(cfg, await fetchJson(cfg.url, 15000, cfg.referer));
+
+  // KKPhim / VodPhim: đọc nhiều trang. Trang sau lỗi thì vẫn giữ phần đã đọc,
+  // riêng trang 1 lỗi mới coi là cả nguồn lỗi (không có gì để so mốc).
+  const all = [];
+  for (let p = 1; p <= SOURCE_PAGES; p++) {
+    try {
+      const url = cfg.url.replace("{page}", String(p));
+      all.push(...mapLatest(cfg, await fetchJson(url, 15000, cfg.referer)));
+    } catch (e) {
+      if (p === 1) throw e;
+      console.warn(`[${cfg.src}] page ${p} lỗi (${e.message}) — bỏ qua, giữ các trang trước.`);
+    }
+  }
+  const seen = new Set();
+  return all.filter((it) => {
+    if (seen.has(it.slug)) return false;
+    seen.add(it.slug);
+    return true;
+  });
 }
 
 // ---------- So khớp phim đã có trong DB ----------
@@ -457,7 +479,7 @@ async function main() {
   const state = await loadState();
   state.__runs = (parseInt(state.__runs) || 0) + 1;
   const sweep = process.env.FORCE_SWEEP === "1" || state.__runs % SWEEP_EVERY === 0;
-  if (sweep) console.log(`Lượt ${state.__runs}: quét lại page 1 (bỏ qua mốc modified) để không sót tập mới.`);
+  if (sweep) console.log(`Lượt ${state.__runs}: quét lại các trang đang quét (bỏ qua mốc modified) để không sót tập mới.`);
   const changed = [];
   const latestBySrc = {};
 
@@ -476,14 +498,14 @@ async function main() {
       const prev = bucket[it.slug];
       bucket[it.slug] = it.modified;
       // Lần đầu chỉ ghi mốc — không import cả danh sách "mới cập nhật".
-      // Lần sau: mốc ĐỔI hoặc SLUG MỚI xuất hiện trên page 1 đều đưa vào xét.
+      // Lần sau: mốc ĐỔI hoặc SLUG MỚI xuất hiện trên các trang đang quét đều đưa vào xét.
       // Trước đây chỉ xét khi có `prev`, nên phim mới lần đầu bị bỏ qua và
       // không bao giờ được thêm nếu nó không đổi mốc lần nữa.
       if (!firstRun && (!prev || prev !== it.modified)) changed.push(it);
     });
   });
 
-  // Định kỳ (mặc định 2h/lần) quét lại page 1 kể cả khi mốc không đổi — đề phòng
+  // Định kỳ (mặc định 2h/lần) quét lại các trang đang quét kể cả khi mốc không đổi — đề phòng
   // nguồn cập nhật tập nhưng quên đổi modified, hoặc lượt trước bị lỗi mạng.
   if (sweep) {
     const seen = new Set(changed.map((it) => `${it.src}:${it.slug}`));
@@ -498,8 +520,8 @@ async function main() {
   }
 
   // KHÔNG return sớm ở đây: dù không có mốc modified đổi, vẫn phải xét toàn bộ
-  // page 1 của KK/VodPhim để thêm phim mới (phim mới chỉ xuất hiện 1 lần trên
-  // page 1 rồi trôi đi, nên phụ thuộc vào mốc đổi là không bao giờ thêm được).
+  // các trang đang quét của KK/VodPhim để thêm phim mới (phim mới chỉ xuất hiện 1 lần trên
+  // các trang đang quét rồi trôi đi, nên phụ thuộc vào mốc đổi là không bao giờ thêm được).
   if (!changed.length) console.log("Không có mốc đổi — vẫn xét ứng viên phim mới KK/VP…");
 
   try {
@@ -516,7 +538,7 @@ async function main() {
       targets.push(m);
     });
 
-    // Thêm phim MỚI: xét TOÀN BỘ page 1 của KK/VodPhim, không phụ thuộc vào
+    // Thêm phim MỚI: xét TOÀN BỘ các trang đang quét của KK/VodPhim, không phụ thuộc vào
     // mốc modified (mốc chỉ dùng để quyết định sync tập cho phim đã có).
     // Loại các slug đã lưu trong extra.sourceSlug để khỏi gọi detail lại mãi.
     const known = { kk: new Set(), vp: new Set() };
@@ -539,7 +561,7 @@ async function main() {
         newCandidates.push(it);
       }
     }
-    // Phòng trường hợp item đổi mốc nhưng không còn nằm trong page 1 lúc đọc.
+    // Phòng trường hợp item đổi mốc nhưng không còn nằm trong các trang đang quét lúc đọc.
     changed.forEach((it) => {
       if (!ADD_SOURCES.includes(it.src) || !it.slug || known[it.src].has(it.slug)) return;
       const key = `${it.src}:${it.slug}`;

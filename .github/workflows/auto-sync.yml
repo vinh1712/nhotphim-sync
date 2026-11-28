@@ -1,6 +1,6 @@
 name: Auto sync nhẹ (3 nguồn)
 
-# Chạy ngầm, không cần mở trang admin. Mỗi lượt chỉ đọc page 1 "phim mới cập
+# Chạy ngầm, không cần mở trang admin. Mỗi lượt đọc 3 trang đầu "phim mới cập
 # nhật" của 3 nguồn, sync phim có mốc modified đổi (có quét lại định kỳ) và tối
 # đa 1 phim Trung Quốc mới từ KKPhim/VodPhim.
 # GitHub `schedule` có thể chạy trễ/không đều nên lịch 30 phút chính do
@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       force_sweep:
-        description: "Ép quét lại page 1 (để kiểm chứng SV1/NguonC ngay)"
+        description: "Ép quét lại các trang đang đọc (kiểm chứng SV1/NguonC ngay)"
         type: boolean
         default: false
 
@@ -55,6 +55,8 @@ jobs:
           NGUONC_LIST_FILE: nc-latest.json
           AUTO_ADD_COUNTRY: cn
           AUTO_ADD_MIN_YEAR: "2026"
+          SOURCE_PAGES: "3"
+          MAX_SYNC_MOVIES: "24"
           SWEEP_EVERY: "4"
           FORCE_SWEEP: ${{ inputs.force_sweep && '1' || '0' }}
         run: node scripts/auto-sync.js
