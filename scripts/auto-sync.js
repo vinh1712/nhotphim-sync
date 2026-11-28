@@ -481,6 +481,7 @@ async function main() {
   const sweep = process.env.FORCE_SWEEP === "1" || state.__runs % SWEEP_EVERY === 0;
   if (sweep) console.log(`Lượt ${state.__runs}: quét lại các trang đang quét (bỏ qua mốc modified) để không sót tập mới.`);
   const changed = [];
+  const prevMarks = new Map(); // slug -> mốc CŨ, để hoàn tác nếu lượt này không kịp xử lý
   const latestBySrc = {};
 
   const results = await Promise.allSettled(SOURCES.map(fetchLatest));
@@ -501,7 +502,10 @@ async function main() {
       // Lần sau: mốc ĐỔI hoặc SLUG MỚI xuất hiện trên các trang đang quét đều đưa vào xét.
       // Trước đây chỉ xét khi có `prev`, nên phim mới lần đầu bị bỏ qua và
       // không bao giờ được thêm nếu nó không đổi mốc lần nữa.
-      if (!firstRun && (!prev || prev !== it.modified)) changed.push(it);
+      if (!firstRun && (!prev || prev !== it.modified)) {
+        changed.push(it);
+        prevMarks.set(`${src}:${it.slug}`, prev);
+      }
     });
   });
 
@@ -528,11 +532,14 @@ async function main() {
     const movies = await loadMoviesLite();
     const targets = [], seen = new Set();
     const ncSlugByMovieId = new Map();
+    const itemKeysByMovieId = new Map();
     changed.forEach((it) => {
       const m = findMovie(it, movies);
       if (!m) return;
       // Nhớ slug NguonC của item vừa đổi để truyền vào sync (điền đúng SV1).
       if (it.src === "nc" && it.slug) ncSlugByMovieId.set(m.id, it.slug);
+      if (!itemKeysByMovieId.has(m.id)) itemKeysByMovieId.set(m.id, new Set());
+      itemKeysByMovieId.get(m.id).add(`${it.src}:${it.slug}`);
       if (seen.has(m.id)) return;
       seen.add(m.id);
       targets.push(m);
@@ -572,6 +579,7 @@ async function main() {
     console.log(`Đổi ${changed.length} mốc → ${targets.length} phim có trong DB; ${newCandidates.length} ứng viên mới KK/VP chưa có slug trong DB.`);
 
     const notifs = [];
+    const syncedKeys = new Set();
     let synced = 0;
     if (targets.length) {
       const epsMap = await loadEpisodesByIds(targets.map((m) => m.id));
@@ -585,6 +593,7 @@ async function main() {
           if (!result) continue;
           if (await patchMovie(m.id, result.fields)) {
             synced++;
+            for (const key of (itemKeysByMovieId.get(m.id) || [])) syncedKeys.add(key);
             if (result.hasNewEp) {
               console.log(`  ✓ Tập mới: ${m.title} ${m.currentep || 0} → ${result.curNum}`);
               notifs.push({ title: m.title, ep: result.ep, poster: m.poster || "", created_at: new Date().toISOString() });
@@ -603,7 +612,21 @@ async function main() {
     const added = await addNewMovies(newCandidates, state, movies);
     console.log(`Xong! Đã sync ${synced}/${Math.min(targets.length, MAX_SYNC_MOVIES)} phim, ${notifs.length} tập mới, ${DRY_RUN ? "sẽ thêm" : "thêm"} ${added} phim mới.`);
   } finally {
-    // Luôn lưu mốc đã đọc, kể cả khi sync lỗi giữa chừng → lần sau không xử lý lại cả danh sách.
+    // Chỉ "đánh dấu đã xử lý" cho item thực sự sync/xử lý thành công. Các item
+    // bị bỏ lại do MAX_SYNC_MOVIES hoặc lỗi sẽ GIỮ NGUYÊN mốc cũ để lượt sau
+    // tự xử lý tiếp (không phải đợi chu kỳ sweep).
+    let pending = 0;
+    for (const [key, prev] of prevMarks) {
+      if (syncedKeys.has(key)) continue;
+      const idx = key.indexOf(":");
+      const src = key.slice(0, idx), slug = key.slice(idx + 1);
+      const bucket = state[src];
+      if (!bucket) continue;
+      if (prev === undefined) delete bucket[slug];
+      else bucket[slug] = prev;
+      pending++;
+    }
+    if (pending) console.log(`Giữ lại ${pending} mốc chưa xử lý cho lượt sau.`);
     await saveState(state);
   }
 }
