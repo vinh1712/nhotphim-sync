@@ -454,6 +454,11 @@ async function kkDetail(slug) {
     if (!d?.movie) return { movie: null, episodes: [] };
     return {
       movie: {
+        // Giữ tên gốc để kiểm tra slug đã lưu có đúng phim không (trước đây thiếu
+        // 2 field này nên log báo "phim undefined" khi chặn sai quốc gia).
+        name: d.movie.name || "",
+        origin_name: d.movie.origin_name || "",
+        content: d.movie.content || "",
         // Lưu ý: field "poster_url" của KKPhim mới thật sự là ảnh poster (dọc),
         // còn "thumb_url" của họ là ảnh backdrop/thumb (ngang) — ưu tiên poster_url trước.
         thumb_url: d.movie.poster_url || d.movie.thumb_url || "",
@@ -497,7 +502,35 @@ function countryMatches(dbCountryCode, sourceCountryArr) {
   if (!sourceCountryArr || !sourceCountryArr.length) return true; // nguồn không có info → không chặn
   return sourceCountryArr.some((c) => COUNTRY_IMPORT_MAP[(c.name || "").toLowerCase()] === dbCountryCode);
 }
+// Detail của KKPhim/VodPhim có khớp với phim đang lưu trong DB không (dùng khi
+// đã có slug lưu sẵn trong extra.sourceSlug — khỏi search lại theo tên). Năm lệch
+// tối đa 1 như các chỗ khác; tên so khớp lỏng nhưng vẫn phân biệt Phần 1/Phần 2.
+function sourceDetailMatches(m, mv) {
+  if (!m || !mv) return false;
+  const dbYear = parseInt(m.year) || 0;
+  const srcYear = parseInt(mv.year) || 0;
+  if (dbYear && srcYear && Math.abs(dbYear - srcYear) > 1) return false;
+  const dbTitles = [m.title, m.titleen].filter(Boolean);
+  const srcTitles = [mv.name, mv.origin_name].filter(Boolean);
+  return dbTitles.some((a) => srcTitles.some((b) => looseTitleMatch(a, b)));
+}
+
 async function getKKFullData(m) {
+  // Ưu tiên slug đã lưu trong extra.sourceSlug.kk (phim do auto-sync thêm) — chính
+  // xác hơn search theo tên, tránh trường hợp tên Việt/Anh lệch nhau làm sync tập
+  // bị bỏ sót dù nguồn vẫn có tập mới.
+  const savedSlug = String(((parseExtra(m.extra) || {}).sourceSlug || {}).kk || "");
+  if (savedSlug) {
+    const detail = await kkDetail(savedSlug);
+    if (detail.movie && sourceDetailMatches(m, detail.movie) && countryMatches(m.country, detail.movie.country)) {
+      return {
+        movie: detail.movie,
+        serverData: pickVietsubServerData(detail.episodes),
+        dubServerData: pickDubServerData(detail.episodes),
+        slug: savedSlug,
+      };
+    }
+  }
   const titleEn = (m.titleen || "").trim();
   const titleVi = (m.title || "").trim();
   const title = titleEn || titleVi;
@@ -517,6 +550,7 @@ async function getKKFullData(m) {
     movie: detail.movie,
     serverData: pickVietsubServerData(detail.episodes),
     dubServerData: pickDubServerData(detail.episodes),
+    slug: pick.slug,
   };
 }
 
@@ -579,20 +613,23 @@ async function vpDetail(slug) {
 }
 
 // Quét danh sách phim theo quốc gia trên VodPhim (dùng cho auto-add phim mới).
-// LƯU Ý: endpoint "/quoc-gia/{slug}" theo đúng chuẩn phổ biến của các site cùng
-// họ Ophim-clone mà VodPhim đang dùng, nhưng chưa gọi thử trực tiếp được từ môi
-// trường này (domain api.xink.pro không trong whitelist mạng của sandbox) — nếu
-// chạy DRY_RUN mà thấy "0 phim" liên tục dù chắc chắn có phim mới, gửi log lại
-// để chỉnh đúng endpoint.
+// Endpoint đúng là /danh-sach?type=latest&country=... (giống URL web
+// vodphim.com/danh-sach?type=latest&country=han-quoc); /quoc-gia/{slug} cũ trả
+// rỗng nên giữ làm fallback cho chắc.
 async function vpCountryList(countrySlug, page) {
   try {
-    const d = await fetchJson(`${VODPHIM_BASE}/quoc-gia/${encodeURIComponent(countrySlug)}?page=${page}`, 15000, "https://vodphim.com/");
-    const items = d?.items || d?.data?.items || [];
+    let d = await fetchJson(`${VODPHIM_BASE}/danh-sach?type=latest&country=${encodeURIComponent(countrySlug)}&page=${page}`, 15000, "https://vodphim.com/");
+    let items = d?.items || d?.data?.items || [];
+    if (!items.length) {
+      d = await fetchJson(`${VODPHIM_BASE}/quoc-gia/${encodeURIComponent(countrySlug)}?page=${page}`, 15000, "https://vodphim.com/");
+      items = d?.items || d?.data?.items || [];
+    }
     return items.map((it) => ({
       name: it.name || "",
       origin_name: it.origin_name || "",
       slug: it.slug || "",
       year: it.year || "",
+      country: it.country || [],
     }));
   } catch (e) {
     console.warn(`  VodPhim quốc gia(${countrySlug}) trang ${page} lỗi:`, e.message);
@@ -600,6 +637,19 @@ async function vpCountryList(countrySlug, page) {
   }
 }
 async function getVPFullData(m) {
+  // Ưu tiên slug VodPhim đã lưu (extra.sourceSlug.vp) — giống SV2.
+  const savedSlug = String(((parseExtra(m.extra) || {}).sourceSlug || {}).vp || "");
+  if (savedSlug) {
+    const detail = await vpDetail(savedSlug);
+    if (detail.movie && sourceDetailMatches(m, detail.movie) && countryMatches(m.country, detail.movie.country)) {
+      return {
+        movie: detail.movie,
+        serverData: pickVietsubServerData(detail.episodes),
+        dubServerData: pickDubServerData(detail.episodes),
+        slug: savedSlug,
+      };
+    }
+  }
   const titleEn = (m.titleen || "").trim();
   const titleVi = (m.title || "").trim();
   const title = titleEn || titleVi;
@@ -619,6 +669,7 @@ async function getVPFullData(m) {
     movie: detail.movie,
     serverData: pickVietsubServerData(detail.episodes),
     dubServerData: pickDubServerData(detail.episodes),
+    slug: pick.slug,
   };
 }
 
@@ -738,12 +789,19 @@ async function pushNotifs(items) {
 // có thể lệch số tập đầu. Mỗi nguồn CHỈ được phép điền đúng cột của nó:
 // NguonC -> link, KKPhim -> link2, VodPhim -> link3. Không mượn link chéo.
 function mergeAllSourceEpisodes(oldEps, sources) {
+  // Tên tập nguồn đôi khi chỉ là số ("5") — hiển thị trên web sẽ xấu. Chuẩn hóa
+  // thành "Tập 5" cho tập MỚI; tập cũ đã có tên chữ thì giữ nguyên.
+  const niceEpName = (name, num) => {
+    const s = String(name || "").trim();
+    if (!s || /^\d+$/.test(s)) return num ? `Tập ${num}` : s;
+    return s;
+  };
   const byNum = new Map();
   const ensure = (num, name, base) => {
     if (!byNum.has(num)) {
       byNum.set(num, {
         ...(base || {}),
-        name: (base && base.name) || name || `Tập ${num}`,
+        name: niceEpName((base && base.name) || name, num),
         link: (base && base.link) || "",
         link2: (base && base.link2) || "",
         link3: (base && base.link3) || "",

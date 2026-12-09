@@ -1,8 +1,8 @@
 name: Auto sync nhẹ (3 nguồn)
 
 # Chạy ngầm, không cần mở trang admin. Mỗi lượt đọc 3 trang đầu "phim mới cập
-# nhật" của 3 nguồn, sync phim có mốc modified đổi (có quét lại định kỳ) và tối
-# đa 1 phim Trung Quốc mới từ KKPhim/VodPhim.
+# nhật" của 3 nguồn, sync phim có mốc modified đổi + xoay vòng phim đang chiếu
+# trong DB, và tối đa 2 phim mới Hàn/Trung từ KKPhim/VodPhim.
 # Cron schedule chạy trên HẠ TẦNG GITHUB nên vẫn chạy khi máy nhà tắt (đây là
 # lịch dự phòng). GitHub hay dồn/trễ cron nên Task Scheduler + trigger-dispatch
 # vẫn là lịch chính ở khung :00/:30 khi máy bật.
@@ -56,10 +56,12 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
           NGUONC_LIST_FILE: nc-latest.json
-          AUTO_ADD_COUNTRY: cn
+          AUTO_ADD_COUNTRY: "kr,cn"
           AUTO_ADD_MIN_YEAR: "2026"
           SOURCE_PAGES: "3"
-          MAX_SYNC_MOVIES: "24"
+          MAX_SYNC_MOVIES: "32"
+          MAX_STALE_MOVIES: "16"
+          MAX_ADD_PER_RUN: "2"
           # Tùy chọn: thêm secret TMDB_API_KEY để lấy điểm TMDb khi API nguồn trả 0.
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           OMDB_API_KEY: ${{ secrets.OMDB_API_KEY || 'trilogy' }}

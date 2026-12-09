@@ -6,8 +6,11 @@
 //   3. Phim đã có trong DB -> sync 3 server RIÊNG BIỆT bằng helper của sync.js
 //      (NguonC -> link, KKPhim -> link2, VodPhim -> link3; không thay thế chéo)
 //      + server Thuyết minh riêng (linkDub/link2Dub/link3Dub).
-//   4. Phim chưa có -> thêm tối đa 1 phim Trung Quốc (năm >= 2026) mỗi lượt,
-//      CHỈ lấy từ KKPhim/VodPhim (NguonC bị Cloudflare chặn trên runner).
+//   4. Phim chưa có -> thêm tối đa MAX_ADD_PER_RUN phim mới (năm >= 2026) mỗi lượt,
+//      quốc gia lấy theo AUTO_ADD_COUNTRY (mặc định "cn", có thể "kr,cn"), CHỈ lấy
+//      từ KKPhim/VodPhim (NguonC bị Cloudflare chặn trên runner).
+//   4b. Xoay vòng toàn bộ phim đang chiếu trong DB (MAX_STALE_MOVIES/lượt) để phim
+//      đã trôi khỏi trang "mới cập nhật" vẫn được sync tập mới định kỳ.
 //   5. Tự điền TMDB/IMDb (extra.tmdbId/tmdbScore/imdbId/imdbScore), Chất lượng
 //      (movies.quality = 4K/HD), duration/director/trailer, sub chuẩn admin,
 //      series_group/part_number và mốc episodesRevision khi sửa tập — GIỐNG
@@ -22,8 +25,9 @@
 //   SUPABASE_URL, SUPABASE_SERVICE_KEY  (bắt buộc, lấy từ sync.js)
 //   DRY_RUN=1                           chỉ log, không ghi DB
 //   AUTO_ADD_MIN_YEAR                   mặc định 2026
-//   AUTO_ADD_COUNTRY                    mã quốc gia cần thêm, mặc định "cn" (Trung Quốc)
+//   AUTO_ADD_COUNTRY                    mã quốc gia cần thêm, mặc định "cn"; ghép nhiều: "kr,cn"
 //   MAX_ADD_PER_RUN / MAX_ADD_DETAILS   số phim thêm / số detail tối đa mỗi lượt
+//   MAX_STALE_MOVIES                    số phim đang chiếu lấy từ vòng xoay toàn DB mỗi lượt
 //   SOURCE_PAGES                        số trang đọc mỗi nguồn (mặc định 3)
 //   MAX_SYNC_MOVIES                     số phim sync / lượt (mặc định 24)
 //   SWEEP_EVERY                         mỗi N lượt quét lại bỏ qua mốc (mặc định 4 = 2h)
@@ -48,10 +52,14 @@ const VODPHIM_BASE = process.env.VODPHIM_BASE || "https://api.xink.pro/api/conte
 
 const SOURCE_PAGES = parseInt(process.env.SOURCE_PAGES) || 3;       // số trang danh sách mỗi nguồn
 const MAX_SYNC_MOVIES = parseInt(process.env.MAX_SYNC_MOVIES) || 24; // phim đã có sync / lượt
+const MAX_STALE_MOVIES = parseInt(process.env.MAX_STALE_MOVIES) || 16; // trong số đó, tối đa bao nhiêu phim lấy từ vòng xoay toàn DB
 const MAX_ADD_PER_RUN = parseInt(process.env.MAX_ADD_PER_RUN) || 1; // phim mới / lượt
 const MAX_DETAILS = parseInt(process.env.MAX_ADD_DETAILS) || 12;    // giới hạn gọi detail / lượt
 const MIN_YEAR = parseInt(process.env.AUTO_ADD_MIN_YEAR) || 2026;
-const AUTO_ADD_COUNTRY = (process.env.AUTO_ADD_COUNTRY || "cn").toLowerCase(); // cn = Trung Quốc
+// AUTO_ADD_COUNTRY nhận danh sách, vd "kr,cn" — thêm phim mới của CẢ 2 quốc gia.
+const AUTO_ADD_COUNTRIES = String(process.env.AUTO_ADD_COUNTRY || "cn")
+  .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+const AUTO_ADD_COUNTRY = AUTO_ADD_COUNTRIES[0] || "cn"; // alias cũ cho log
 const SOURCE_FAIL_LIMIT = 2; // 1 nguồn lỗi 2 lần liên tiếp -> bỏ nguồn đó trong lượt này
 const SWEEP_EVERY = parseInt(process.env.SWEEP_EVERY) || 4; // mỗi 4 lượt (2h) quét lại các trang đang quét
 const NC_FRESH_MS = 45 * 60 * 1000; // cache nc-cache tươi trong 45 phút
@@ -352,17 +360,23 @@ async function detailVP(slug) {
 const DETAILERS = { nc: detailNC, kk: detailKK, vp: detailVP };
 
 // ---------- Thêm phim mới ----------
-// Mặc định thêm phim Trung Quốc (cn) năm >= 2026. Có thể đổi bằng env
-// AUTO_ADD_COUNTRY=kr|us|... ; so khớp cả mã lẫn tên để nguồn trả string vẫn dính.
-const COUNTRY_NAMES = { cn: "trung quoc", kr: "han quoc", jp: "nhat ban", us: "au my", vn: "viet nam" };
-function isAllowedCountry(country) {
+// Mặc định thêm phim Trung Quốc (cn) năm >= 2026. Có thể đổi/ghép nhiều quốc gia
+// bằng env AUTO_ADD_COUNTRY=kr,cn ; so khớp cả mã lẫn tên để nguồn trả string vẫn dính.
+const COUNTRY_NAMES = { cn: "trung quoc", kr: "han quoc", jp: "nhat ban", us: "au my", vn: "viet nam", th: "thai lan", tw: "dai loan", hk: "hong kong" };
+
+// Quốc gia đầu tiên trong danh sách được cấu hình mà item/nguồn thuộc về.
+function allowedCountryOf(country) {
   const arr = Array.isArray(country) ? country : typeof country === "string" ? [country] : [];
-  if (countryCodes(arr).has(AUTO_ADD_COUNTRY)) return true;
-  const wanted = S.normalizeStr(COUNTRY_NAMES[AUTO_ADD_COUNTRY] || AUTO_ADD_COUNTRY);
-  return !!(wanted && arr.some((c) => {
-    const n = S.normalizeStr(String(typeof c === "string" ? c : (c.name || c.slug || "")));
-    return n.includes(wanted);
-  }));
+  const codes = countryCodes(arr);
+  for (const code of AUTO_ADD_COUNTRIES) if (codes.has(code)) return code;
+  for (const code of AUTO_ADD_COUNTRIES) {
+    const wanted = S.normalizeStr(COUNTRY_NAMES[code] || code);
+    if (wanted && arr.some((c) => S.normalizeStr(String(typeof c === "string" ? c : (c.name || c.slug || ""))).includes(wanted))) return code;
+  }
+  return "";
+}
+function isAllowedCountry(country) {
+  return !!allowedCountryOf(country);
 }
 // Giữ alias cũ để không phá test/code gọi isKorean.
 const isKorean = isAllowedCountry;
@@ -557,6 +571,17 @@ function metaPatchForMovie(m, sources, syncResult) {
   };
   const extra = parseExtra(m.extra) || {};
   const next = { ...extra };
+  // Lưu slug nguồn vừa khớp vào extra.sourceSlug để các lần sync sau gọi thẳng
+  // detail (getKKFullData/getVPFullData ưu tiên slug này), không phải search lại
+  // theo tên — tránh sót tập khi tên Việt/Anh giữa DB và nguồn lệch nhau.
+  const foundSlugs = {};
+  for (const src of ["nc", "kk", "vp"]) {
+    const s = sources && sources[src];
+    if (s && s.movie && s.slug) foundSlugs[src] = String(s.slug);
+  }
+  if (Object.keys(foundSlugs).length) {
+    next.sourceSlug = { ...(next.sourceSlug || {}), ...foundSlugs };
+  }
   for (const src of ["kk", "vp"]) {
     const r = ratingsFromRaw(details[src]);
     for (const k of META_KEYS) if (!next[k] && r[k]) next[k] = r[k];
@@ -625,7 +650,7 @@ function metaPatchForMovie(m, sources, syncResult) {
   return fields;
 }
 
-function buildNewPayload(movie, episodes, src, slug, meta) {
+function buildNewPayload(movie, episodes, src, slug, meta, fallbackCountry) {
   const isSingle = movie.type === "single";
   const serverData = pickVietsubServerData(episodes);
   // Admin lưu server Thuyết minh riêng — chỉ lấy server ghi rõ dub, không chèn link Vietsub.
@@ -642,7 +667,7 @@ function buildNewPayload(movie, episodes, src, slug, meta) {
   const genres = (movie.category || []).map((g) => GENRE_IMPORT_MAP[String((g && g.name) || "").toLowerCase()]).filter(Boolean).join(",");
   const countryName = String((movie.country && movie.country[0] && movie.country[0].name) || "").toLowerCase();
   const countrySlug = String((movie.country && movie.country[0] && movie.country[0].slug) || "").toLowerCase();
-  const countryVal = COUNTRY_IMPORT_MAP[countryName] || COUNTRY_IMPORT_MAP[countrySlug] || "kr";
+  const countryVal = COUNTRY_IMPORT_MAP[countryName] || COUNTRY_IMPORT_MAP[countrySlug] || fallbackCountry || "kr";
   const sub = subFromLang(movie.lang) || "Vietsub"; // giống app.js:subFromLang
   const slot = src === "nc" ? "link" : src === "kk" ? "link2" : "link3";
   const first = serverData[0] || {};
@@ -705,8 +730,15 @@ const ADD_SOURCES = ["kk", "vp"];
 
 async function addNewMovies(candidates, state, movies) {
   if (!candidates.length) return 0;
-  const pool = candidates.filter((it) =>
-    ADD_SOURCES.includes(it.src) && (parseInt(it.year) || 0) >= MIN_YEAR);
+  const pool = candidates.filter((it) => {
+    if (!ADD_SOURCES.includes(it.src)) return false;
+    if ((parseInt(it.year) || 0) < MIN_YEAR) return false;
+    // Lọc sớm theo country có sẵn ở danh sách để không tốn quota detail cho
+    // quốc gia không cấu hình (trước đây phải gọi detail mới biết).
+    const listCountry = Array.isArray(it.country) ? it.country : [];
+    if (listCountry.length && !isAllowedCountry(listCountry)) return false;
+    return true;
+  });
   if (!pool.length) return 0;
 
   const cur = ADD_SOURCES.indexOf(state.lastSrc);
@@ -734,6 +766,24 @@ async function addNewMovies(candidates, state, movies) {
     if (b) ordered.push(b);
   }
 
+  // Đan xen theo QUỐC GIA nữa: khi cấu hình "kr,cn", lấy lần lượt mỗi nước 1
+  // phim để phim Hàn không bị phim Trung (thường đông hơn) chiếm hết quota.
+  if (AUTO_ADD_COUNTRIES.length > 1) {
+    const groups = new Map();
+    ordered.forEach((it) => {
+      const key = allowedCountryOf(it.country) || "?";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(it);
+    });
+    const mixed = [];
+    const maxLen = Math.max(...[...groups.values()].map((a) => a.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const arr of groups.values()) if (arr[i]) mixed.push(arr[i]);
+    }
+    ordered.length = 0;
+    ordered.push(...mixed);
+  }
+
   const existing = movies.map(asExisting);
   let added = 0, checked = 0;
   const failures = { kk: 0, vp: 0 };
@@ -748,8 +798,9 @@ async function addNewMovies(candidates, state, movies) {
       const { movie, episodes, raw } = await DETAILERS[it.src](it.slug);
       if (!movie || !movie.name) { failures[it.src]++; continue; }
       if ((parseInt(movie.year) || 0) < MIN_YEAR) continue;
-      if (!isAllowedCountry(movie.country)) {
-        console.log(`  = Bỏ qua (không phải ${AUTO_ADD_COUNTRY}): ${movie.name}`);
+      const detectedCountry = allowedCountryOf(movie.country) || allowedCountryOf(it.country);
+      if (!detectedCountry) {
+        console.log(`  = Bỏ qua (không phải ${AUTO_ADD_COUNTRIES.join("/")}): ${movie.name}`);
         continue;
       }
       if (isDuplicateMovie(movie.name, movie.origin_name, movie.year, existing)) {
@@ -759,7 +810,7 @@ async function addNewMovies(candidates, state, movies) {
       const meta = await metaFromDetails({ [it.src]: raw }, {
         title: movie.name, titleEn: movie.origin_name, year: movie.year,
       });
-      const payload = buildNewPayload(movie, episodes, it.src, it.slug, meta);
+      const payload = buildNewPayload(movie, episodes, it.src, it.slug, meta, detectedCountry);
       if (!payload.title) continue;
       if (await insertMovie(payload)) {
         added++;
@@ -781,12 +832,25 @@ async function addNewMovies(candidates, state, movies) {
 }
 
 // ---------- main ----------
+// Chọn các phim đang chiếu LÂU NHẤT chưa được sync để xoay vòng toàn bộ DB. Nhờ
+// vậy phim đã trôi khỏi trang "mới cập nhật" vẫn được kiểm tra tập mới định kỳ,
+// không phụ thuộc việc nó có nằm trong 3 trang đầu của nguồn hay không.
+function pickStaleTargets(movies, marks, limit, exclude) {
+  if (limit <= 0) return [];
+  return movies
+    .filter((m) => m.id && m.type !== "movie" && m.epstatus !== "Hoàn thành" && !exclude.has(m.id))
+    .sort((a, b) => (parseInt(marks[a.id]) || 0) - (parseInt(marks[b.id]) || 0) || a.id - b.id)
+    .slice(0, limit);
+}
+
 async function main() {
   console.log(`Auto-sync ngắn bắt đầu ${new Date().toISOString()}${DRY_RUN ? " (DRY RUN)" : ""}`);
   // Mỗi lượt được phép thử lại NguonC từ đầu; trong lượt thì 403 chỉ báo 1 lần.
   resetNcDirectBlock();
   const state = await loadState();
   state.__runs = (parseInt(state.__runs) || 0) + 1;
+  // Mốc "lần chạy cuối" của từng phim (theo id) cho vòng xoay toàn DB.
+  const syncMarks = state.__sync && typeof state.__sync === "object" ? state.__sync : (state.__sync = {});
   const sweep = process.env.FORCE_SWEEP === "1" || state.__runs % SWEEP_EVERY === 0;
   if (sweep) console.log(`Lượt ${state.__runs}: quét lại các trang đang quét (bỏ qua mốc modified) để không sót tập mới.`);
   const changed = [];
@@ -857,6 +921,19 @@ async function main() {
       targets.push(m);
     });
 
+    // Xoay vòng toàn bộ phim đang chiếu: lấy thêm N phim lâu nhất chưa được sync.
+    // Đây là lưới an toàn cho các phim đã rơi khỏi trang "mới cập nhật" trước khi
+    // kịp sync (nguồn đổi tên, lượt trước lỗi, quá giới hạn MAX_SYNC_MOVIES...).
+    // Luôn GIỮ ĐỦ slot cho vòng xoay, không để danh sách "mới cập nhật" chiếm hết
+    // (nếu không, các phim cũ sẽ không bao giờ được kiểm tra lại).
+    const staleTargets = pickStaleTargets(movies, syncMarks, Math.min(MAX_STALE_MOVIES, MAX_SYNC_MOVIES), seen);
+    if (staleTargets.length) {
+      const changedSlots = Math.max(0, MAX_SYNC_MOVIES - staleTargets.length);
+      if (targets.length > changedSlots) targets.length = changedSlots;
+      staleTargets.forEach((m) => { seen.add(m.id); targets.push(m); });
+      console.log(`+ Xoay vòng ${staleTargets.length} phim đang chiếu lâu chưa sync (DB có ${movies.length} phim) — kế hoạch sync ${targets.length} phim.`);
+    }
+
     // Thêm phim MỚI: xét TOÀN BỘ các trang đang quét của KK/VodPhim, không phụ thuộc vào
     // mốc modified (mốc chỉ dùng để quyết định sync tập cho phim đã có).
     // Loại các slug đã lưu trong extra.sourceSlug để khỏi gọi detail lại mãi.
@@ -920,6 +997,10 @@ async function main() {
           }
         } catch (e) {
           console.warn(`  Lỗi sync ${m.title}: ${e.message}`);
+        } finally {
+          // Ghi mốc xoay vòng kể cả khi phim không tìm được nguồn/lỗi — lần sau vòng
+          // xoay sẽ chuyển sang phim khác, không kẹt mãi ở cùng một danh sách.
+          syncMarks[m.id] = state.__runs;
         }
         await sleep(300);
       }
@@ -954,6 +1035,7 @@ if (require.main === module) {
 
 module.exports = {
   modTime, findMovie, buildNewPayload, isKorean, isAllowedCountry, countryCodes,
+  allowedCountryOf, pickStaleTargets,
   fetchLatest, withNcSlug, SOURCES, addNewMovies,
   normQuality, ratingsFromRaw, metaFromDetails, metaPatchForMovie,
 };
